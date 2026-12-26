@@ -21,6 +21,7 @@ from vuze_lens_repair import (
     apply_360_temporal_repair,
     read_gray_png,
     crop_sensor_mask_for_video,
+    expand_360_sensor_mask,
     gaussian_blur,
 )
 
@@ -1180,7 +1181,7 @@ def dehaze_360_lens(y_img, uv_img, mask_y, mask_uv, valid_y, strength=1.0): # ma
     w_img = y_img.shape[3]
     ds = 8 if w_img >= 2000 else (4 if w_img >= 1000 else 2)
     scale_sig = (w_img / 5760.0) / (ds / 8.0)
-    sig_loc = max(1.0, 14.0 * scale_sig)
+    sig_loc = max(1.0, 6.0 * scale_sig)
     sig_ring = max(1.5, 20.0 * scale_sig)
 
     # Kicsinyitett 1/8 skalan FP32 Gauss-szures (pontos es elhanyagolhato koltsegu)
@@ -1192,10 +1193,15 @@ def dehaze_360_lens(y_img, uv_img, mask_y, mask_uv, valid_y, strength=1.0): # ma
         gaussian_blur(y_ds * Wh_ds, sig_ring) / (gaussian_blur(Wh_ds, sig_ring) + 1e-4),
         size=y_img.shape[2:], mode="bilinear", align_corners=False,
     ).to(pix_dt)
-    veil_lift = (A_loc - ring_bg).clamp(0.0, 28.0)
-    beta = 0.46
-    y_out = ((A_loc - 0.90 * veil_lift * eff_m_y) + (y_img - A_loc) / (1.0 - beta * eff_m_y)).clamp(0.0, 255.0)
-    uv_out = (128.0 + (uv_img - 128.0) * (1.0 + 0.48 * eff_m_uv)).clamp(0.0, 255.0)
+    veil_lift = (A_loc - ring_bg).clamp(0.0, 22.0)
+    beta = 0.28
+    raw_boost = (y_img - A_loc) * (beta * eff_m_y / (1.0 - beta * eff_m_y))
+    shadow_guard = ((y_img - 20.0) / 60.0).clamp(0.15, 1.0)
+    boost = 26.0 * torch.tanh(raw_boost / 26.0)
+    boost = torch.where(boost < 0.0, boost * shadow_guard * 0.65, boost)
+    y_out = (y_img - 0.75 * veil_lift * eff_m_y * shadow_guard + boost).clamp(0.0, 255.0)
+    sg_uv = F.avg_pool2d(shadow_guard, 2, stride=2).to(uv_img.dtype)
+    uv_out = (128.0 + (uv_img - 128.0) * (1.0 + 0.25 * eff_m_uv * sg_uv)).clamp(0.0, 255.0)
     return y_out, uv_out
 
 
@@ -1207,8 +1213,9 @@ def _make_norm_xy_grids(h, w, device):
 
 def align_360_seam_local(
     y0, y1, uv0, uv1, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
-    base_grids, m0_uv=None, m1_uv=None, feather_deg=5.0, max_dx_8=10,
-): # lokalis cirkularis vizszintes varrat-igazitas (1/8 ZNCC + szimmetrikus fel-warp + keskeny 5 fokos varrat)
+    base_grids, m0_uv=None, m1_uv=None, feather_deg=5.0, max_dx_8=10, max_dy_8=3,
+    mc0_uv=None, mc1_uv=None,
+): # lokalis cirkularis 2D (dx, dy) varrat-igazitas (1/8 batched ZNCC + szimmetrikus fel-warp + keskeny 5 fokos varrat)
     r8 = F.avg_pool2d(y0.float(), 8, 8)
     s8 = F.avg_pool2d(y1.float(), 8, 8)
     h8, w8 = r8.shape[2], r8.shape[3]
@@ -1231,24 +1238,53 @@ def align_360_seam_local(
     rs = torch.sqrt((bm(r8 * r8) - rm * rm).clamp(min=1e-4))
     sm = bm(s8)
     ss = torch.sqrt((bm(s8 * s8) - sm * sm).clamp(min=1e-4))
-    corrs = []
-    for dx in range(-max_dx_8, max_dx_8 + 1):
-        sc = torch.roll(s8, shifts=-dx, dims=3)
-        scm = torch.roll(sm, shifts=-dx, dims=3)
-        scs = torch.roll(ss, shifts=-dx, dims=3)
-        corrs.append((bm(r8 * sc) - rm * scm) / (rs * scs + 1e-4))
-    C = torch.cat(corrs, dim=1)
-    best_c, best_i = C.max(dim=1, keepdim=True)
-    n_c = C.shape[1]
-    cm1 = C.gather(1, (best_i - 1).clamp(0, n_c - 1))
-    cp1 = C.gather(1, (best_i + 1).clamp(0, n_c - 1))
-    denom = cm1 - 2.0 * best_c + cp1
-    sub = torch.where(
-        (best_i > 0) & (best_i < n_c - 1) & (denom.abs() > 1e-5),
-        0.5 * (cm1 - cp1) / denom,
+
+    def pad_s(t):
+        tp = F.pad(t, (max_dx_8, max_dx_8, 0, 0), mode="circular")
+        return F.pad(tp, (0, 0, max_dy_8, max_dy_8), mode="replicate")
+
+    s8_p, sm_p, ss_p = pad_s(s8), pad_s(sm), pad_s(ss)
+    n_dx = 2 * max_dx_8 + 1
+    n_dy = 2 * max_dy_8 + 1
+    corr_rows = []
+    for dy in range(-max_dy_8, max_dy_8 + 1):
+        y0_p = max_dy_8 + dy
+        y1_p = y0_p + h8
+        sc_b = s8_p[:, :, y0_p:y1_p, :].unfold(3, w8, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+        scm_b = sm_p[:, :, y0_p:y1_p, :].unfold(3, w8, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+        scs_b = ss_p[:, :, y0_p:y1_p, :].unfold(3, w8, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+        c_b = (bm(r8 * sc_b) - rm * scm_b) / (rs * scs_b + 1e-4)
+        corr_rows.append(c_b.squeeze(1).unsqueeze(0))
+    C2d = torch.stack(corr_rows, dim=1) # [1, n_dy, n_dx, h8, w8]
+    C_flat = C2d.view(1, n_dy * n_dx, h8, w8)
+    best_c, best_f = C_flat.max(dim=1, keepdim=True)
+    best_iy = best_f // n_dx
+    best_ix = best_f % n_dx
+
+    def gather_2d(iy, ix):
+        idx_f = iy.clamp(0, n_dy - 1) * n_dx + ix.clamp(0, n_dx - 1)
+        return C_flat.gather(1, idx_f)
+
+    cx_m1 = gather_2d(best_iy, best_ix - 1)
+    cx_p1 = gather_2d(best_iy, best_ix + 1)
+    den_x = cx_m1 - 2.0 * best_c + cx_p1
+    sub_x = torch.where(
+        (best_ix > 0) & (best_ix < n_dx - 1) & (den_x.abs() > 1e-5),
+        0.5 * (cx_m1 - cx_p1) / den_x,
         torch.zeros_like(best_c),
     ).clamp(-0.5, 0.5)
-    dx8 = (best_i.float() - float(max_dx_8)) + sub
+
+    cy_m1 = gather_2d(best_iy - 1, best_ix)
+    cy_p1 = gather_2d(best_iy + 1, best_ix)
+    den_y = cy_m1 - 2.0 * best_c + cy_p1
+    sub_y = torch.where(
+        (best_iy > 0) & (best_iy < n_dy - 1) & (den_y.abs() > 1e-5),
+        0.5 * (cy_m1 - cy_p1) / den_y,
+        torch.zeros_like(best_c),
+    ).clamp(-0.5, 0.5)
+
+    dx8 = (best_ix.float() - float(max_dx_8)) + sub_x
+    dy8 = (best_iy.float() - float(max_dy_8)) + sub_y
     W = (
         ov8.float()
         * m_ok8
@@ -1266,10 +1302,11 @@ def align_360_seam_local(
         out = F.conv2d(F.pad(t, (rad, rad, 0, 0), mode="circular"), kh)
         return F.conv2d(F.pad(out, (0, 0, rad, rad), mode="replicate"), kv)
 
-    dx8_sm = blur_circ(dx8 * W, 10.0) / (blur_circ(W, 10.0) + 1e-4)
     ys_n = torch.linspace(0.0, 1.0, h8, device=y0.device).view(1, 1, h8, 1)
     lat_w = ((ys_n - 0.08) / 0.08).clamp(0.0, 1.0) * ((0.92 - ys_n) / 0.08).clamp(0.0, 1.0)
-    dx8_sm = dx8_sm * lat_w
+    w_s = blur_circ(W, 5.0) + 0.06 * blur_circ(W, 14.0) + 1e-4
+    dx8_sm = ((blur_circ(dx8 * W, 5.0) + 0.06 * blur_circ(dx8 * W, 14.0)) / w_s) * lat_w
+    dy8_sm = ((blur_circ(dy8 * W, 5.0) + 0.06 * blur_circ(dy8 * W, 14.0)) / w_s) * lat_w
 
     w0_uv0, w1_uv0, _ = compute_360_blend_weights(
         th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
@@ -1278,30 +1315,35 @@ def align_360_seam_local(
     w0_y0 = F.interpolate(w0_uv0, scale_factor=2, mode="bilinear", align_corners=False)
     w1_y0 = F.interpolate(w1_uv0, scale_factor=2, mode="bilinear", align_corners=False)
     dx_norm_uv = F.interpolate(dx8_sm, size=uv0.shape[2:], mode="bilinear", align_corners=False) * (2.0 / float(w8))
+    dy_norm_uv = F.interpolate(dy8_sm, size=uv0.shape[2:], mode="bilinear", align_corners=False) * (2.0 / float(h8))
     dx_norm_y = F.interpolate(dx8_sm, size=y0.shape[2:], mode="bilinear", align_corners=False) * (2.0 / float(w8))
+    dy_norm_y = F.interpolate(dy8_sm, size=y0.shape[2:], mode="bilinear", align_corners=False) * (2.0 / float(h8))
 
     (gy_y, gx_y), (gy_uv, gx_uv) = base_grids
 
-    def warp_x(img, shift_norm, gy, gx):
-        gx_w = ((gx + shift_norm[0, 0] + 1.0) % 2.0) - 1.0
-        return F.grid_sample(img, torch.stack([gx_w, gy], dim=-1).unsqueeze(0), mode="bilinear", padding_mode="border", align_corners=False)
+    def warp_xy(img, sh_x, sh_y, gy, gx):
+        gx_w = ((gx + sh_x[0, 0] + 1.0) % 2.0) - 1.0
+        gy_w = (gy + sh_y[0, 0]).clamp(-1.0, 1.0)
+        return F.grid_sample(img, torch.stack([gx_w, gy_w], dim=-1).unsqueeze(0), mode="bilinear", padding_mode="border", align_corners=False)
 
-    sh0_uv = -w1_uv0 * dx_norm_uv
-    sh1_uv = w0_uv0 * dx_norm_uv
-    sh0_y = -w1_y0 * dx_norm_y
-    sh1_y = w0_y0 * dx_norm_y
+    sh0_x_uv, sh0_y_uv = -w1_uv0 * dx_norm_uv, -w1_uv0 * dy_norm_uv
+    sh1_x_uv, sh1_y_uv = w0_uv0 * dx_norm_uv, w0_uv0 * dy_norm_uv
+    sh0_x_y, sh0_y_y = -w1_y0 * dx_norm_y, -w1_y0 * dy_norm_y
+    sh1_x_y, sh1_y_y = w0_y0 * dx_norm_y, w0_y0 * dy_norm_y
 
-    y0_w = warp_x(y0.float(), sh0_y, gy_y, gx_y)
-    y1_w = warp_x(y1.float(), sh1_y, gy_y, gx_y)
-    uv0_w = warp_x(uv0.float(), sh0_uv, gy_uv, gx_uv)
-    uv1_w = warp_x(uv1.float(), sh1_uv, gy_uv, gx_uv)
+    y0_w = warp_xy(y0.float(), sh0_x_y, sh0_y_y, gy_y, gx_y)
+    y1_w = warp_xy(y1.float(), sh1_x_y, sh1_y_y, gy_y, gx_y)
+    uv0_w = warp_xy(uv0.float(), sh0_x_uv, sh0_y_uv, gy_uv, gx_uv)
+    uv1_w = warp_xy(uv1.float(), sh1_x_uv, sh1_y_uv, gy_uv, gx_uv)
 
-    v0_wp = warp_x(v0_uv.float(), sh0_uv, gy_uv, gx_uv)
-    v1_wp = warp_x(v1_uv.float(), sh1_uv, gy_uv, gx_uv)
-    vs0_wp = warp_x(vs0_uv.float(), sh0_uv, gy_uv, gx_uv)
-    vs1_wp = warp_x(vs1_uv.float(), sh1_uv, gy_uv, gx_uv)
-    m0_w = warp_x(m0_uv.float(), sh0_uv, gy_uv, gx_uv) if m0_uv is not None else None
-    m1_w = warp_x(m1_uv.float(), sh1_uv, gy_uv, gx_uv) if m1_uv is not None else None
+    v0_wp = warp_xy(v0_uv.float(), sh0_x_uv, sh0_y_uv, gy_uv, gx_uv)
+    v1_wp = warp_xy(v1_uv.float(), sh1_x_uv, sh1_y_uv, gy_uv, gx_uv)
+    vs0_wp = warp_xy(vs0_uv.float(), sh0_x_uv, sh0_y_uv, gy_uv, gx_uv)
+    vs1_wp = warp_xy(vs1_uv.float(), sh1_x_uv, sh1_y_uv, gy_uv, gx_uv)
+    m0_w = warp_xy(m0_uv.float(), sh0_x_uv, sh0_y_uv, gy_uv, gx_uv) if m0_uv is not None else None
+    m1_w = warp_xy(m1_uv.float(), sh1_x_uv, sh1_y_uv, gy_uv, gx_uv) if m1_uv is not None else None
+    mc0_w = warp_xy(mc0_uv.float(), sh0_x_uv, sh0_y_uv, gy_uv, gx_uv) if mc0_uv is not None else None
+    mc1_w = warp_xy(mc1_uv.float(), sh1_x_uv, sh1_y_uv, gy_uv, gx_uv) if mc1_uv is not None else None
 
     def erode_1px(v):
         vp = F.pad(F.pad(v, (1, 1, 0, 0), mode="circular"), (0, 0, 1, 1), mode="replicate")
@@ -1322,7 +1364,9 @@ def align_360_seam_local(
     w1_y = F.interpolate(w1_uv, scale_factor=2, mode="bilinear", align_corners=False)
     m0_y_w = F.interpolate(m0_w, scale_factor=2, mode="bilinear", align_corners=False) if m0_w is not None else None
     m1_y_w = F.interpolate(m1_w, scale_factor=2, mode="bilinear", align_corners=False) if m1_w is not None else None
-    return y0_w, y1_w, uv0_w, uv1_w, w0_y, w1_y, w0_uv, w1_uv, valid_uv, m0_y_w, m1_y_w, m0_w, m1_w
+    mc0_y_w = F.interpolate(mc0_w, scale_factor=2, mode="bilinear", align_corners=False) if mc0_w is not None else None
+    mc1_y_w = F.interpolate(mc1_w, scale_factor=2, mode="bilinear", align_corners=False) if mc1_w is not None else None
+    return y0_w, y1_w, uv0_w, uv1_w, w0_y, w1_y, w0_uv, w1_uv, valid_uv, m0_y_w, m1_y_w, m0_w, m1_w, mc0_y_w, mc1_y_w, mc0_w, mc1_w
 
 
 def _local_zn(img, win): # lokalis 0-atlagu 1-szorasu normalizalas (expozicio- es vinyetta-fuggetlen)
@@ -1891,6 +1935,7 @@ def render_vuze(
     seam_align=True,
     northlock=1,
     temporal_repair=True,
+    mask_expand=36.0,
 ): # optimalizalt batch-elt CUDA + 10-bit NVENC pipeline
     if eye_size <= 0 or eye_size % 2 != 0:
         raise ValueError(f"Az --eye erteknek pozitiv paros szamnak kell lennie, kapott: {eye_size}")
@@ -1969,10 +2014,11 @@ def render_vuze(
     defect_profile = load_defect_profile(serial, lens_repair)
     repair_states = None
     raw_masks_360 = [None, None]
+    raw_masks_core_360 = [None, None]
     mask_strengths_360 = [1.0, 1.0]
     if defect_profile is not None:
         if is_360:
-            # 360 modban lencse-fuggetlen (CAM_0 / CAM_1) lagy maszk-atvetel + optikai fatyol-csokkentes
+            # 360 modban lencse-fuggetlen (CAM_0 / CAM_1) lagy maszk-atvetel (bovitett) + dehaze (eredeti mag)
             sensor_size = defect_profile.get("sensor_size", [3040, 3040])
             base_dir = defect_profile["_base_dir"]
             cams_info = (left_eye, right_eye)
@@ -1989,8 +2035,10 @@ def render_vuze(
                 if os.path.isfile(mp):
                     s_np = read_gray_png(mp, int(sensor_size[0]), int(sensor_size[1]))
                     s_t = torch.from_numpy(s_np).unsqueeze(0).unsqueeze(0).to(device).float()
-                    m_c = crop_sensor_mask_for_video(s_t, cams_info[ci]["crop"], src_w, src_h)
-                    raw_masks_360[ci] = m_c if raw_masks_360[ci] is None else torch.maximum(raw_masks_360[ci], m_c)
+                    m_core = crop_sensor_mask_for_video(s_t, cams_info[ci]["crop"], src_w, src_h)
+                    raw_masks_core_360[ci] = m_core if raw_masks_core_360[ci] is None else torch.maximum(raw_masks_core_360[ci], m_core)
+                    m_exp = expand_360_sensor_mask(m_core, expand_px=mask_expand) if mask_expand > 0.0 else m_core
+                    raw_masks_360[ci] = m_exp if raw_masks_360[ci] is None else torch.maximum(raw_masks_360[ci], m_exp)
                     mask_strengths_360[ci] = float(d.get("strength", 1.15))
                     if ck not in active_cams:
                         active_cams.append(ck)
@@ -2179,12 +2227,22 @@ def render_vuze(
                         v0_uv, v1_uv = v_uv_b[0:1], v_uv_b[1:2]
                         vs0_uv, vs1_uv = vs_uv_b[0:1], vs_uv_b[1:2]
                         m0_y = m0_uv = m1_y = m1_uv = None
+                        mc0_y = mc0_uv = mc1_y = mc1_uv = None
+                        mc0_uv_f32 = mc1_uv_f32 = None
                         if raw_masks_360[0] is not None:
                             m0_uv = F.grid_sample(raw_masks_360[0], g_uv_b[0:1], mode="bilinear", padding_mode="zeros", align_corners=False)
                             m0_y = F.interpolate(m0_uv, scale_factor=2, mode="bilinear", align_corners=False).to(pix_dtype)
+                            if mask_expand > 0.0 and raw_masks_core_360[0] is not None:
+                                mc0_uv_f32 = F.grid_sample(raw_masks_core_360[0], g_uv_b[0:1], mode="bilinear", padding_mode="zeros", align_corners=False)
+                                mc0_y = F.interpolate(mc0_uv_f32, scale_factor=2, mode="bilinear", align_corners=False).to(pix_dtype)
+                                mc0_uv = mc0_uv_f32.to(pix_dtype)
                         if raw_masks_360[1] is not None:
                             m1_uv = F.grid_sample(raw_masks_360[1], g_uv_b[1:2], mode="bilinear", padding_mode="zeros", align_corners=False)
                             m1_y = F.interpolate(m1_uv, scale_factor=2, mode="bilinear", align_corners=False).to(pix_dtype)
+                            if mask_expand > 0.0 and raw_masks_core_360[1] is not None:
+                                mc1_uv_f32 = F.grid_sample(raw_masks_core_360[1], g_uv_b[1:2], mode="bilinear", padding_mode="zeros", align_corners=False)
+                                mc1_y = F.interpolate(mc1_uv_f32, scale_factor=2, mode="bilinear", align_corners=False).to(pix_dtype)
+                                mc1_uv = mc1_uv_f32.to(pix_dtype)
                         w0_uv, w1_uv, valid_uv = compute_360_blend_weights(
                             th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
                             feather_deg=(5.0 if seam_align else 12.0), mask0=m0_uv, mask1=m1_uv,
@@ -2200,12 +2258,15 @@ def render_vuze(
                             m0_uv = m0_uv.to(pix_dtype)
                         if m1_uv is not None:
                             m1_uv = m1_uv.to(pix_dtype)
+                        if mask_expand <= 0.0:
+                            mc0_y, mc0_uv, mc0_uv_f32 = m0_y, m0_uv, m0_uv_f32
+                            mc1_y, mc1_uv, mc1_uv_f32 = m1_y, m1_uv, m1_uv_f32
                         ov_uv = v0_uv & v1_uv & (m0_uv_f32 < 0.1 if m0_uv_f32 is not None else True) & (m1_uv_f32 < 0.1 if m1_uv_f32 is not None else True)
                         ov_uv_f = ov_uv.to(pix_dtype)
                         ov_cnt = ov_uv.float().sum()
-                        g360_cache = (g_y_b, g_uv_b, w0_y, w1_y, valid_y, v0_y, v1_y, m0_y, m1_y, w0_uv, w1_uv, valid_uv, m0_uv, m1_uv, m0_uv_f32, m1_uv_f32, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv, ov_uv_f, ov_cnt)
+                        g360_cache = (g_y_b, g_uv_b, w0_y, w1_y, valid_y, v0_y, v1_y, m0_y, m1_y, w0_uv, w1_uv, valid_uv, m0_uv, m1_uv, m0_uv_f32, m1_uv_f32, mc0_y, mc1_y, mc0_uv, mc1_uv, mc0_uv_f32, mc1_uv_f32, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv, ov_uv_f, ov_cnt)
                     else:
-                        g_y_b, g_uv_b, w0_y, w1_y, valid_y, v0_y, v1_y, m0_y, m1_y, w0_uv, w1_uv, valid_uv, m0_uv, m1_uv, m0_uv_f32, m1_uv_f32, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv, ov_uv_f, ov_cnt = g360_cache
+                        g_y_b, g_uv_b, w0_y, w1_y, valid_y, v0_y, v1_y, m0_y, m1_y, w0_uv, w1_uv, valid_uv, m0_uv, m1_uv, m0_uv_f32, m1_uv_f32, mc0_y, mc1_y, mc0_uv, mc1_uv, mc0_uv_f32, mc1_uv_f32, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv, ov_uv_f, ov_cnt = g360_cache
 
                     ey = F.grid_sample(y, g_y_b, mode="bicubic", padding_mode="zeros", align_corners=False).to(pix_dtype)
                     y0, y1 = ey[0:1], ey[1:2]
@@ -2238,14 +2299,19 @@ def render_vuze(
 
                     m0_y_eff, m1_y_eff = m0_y, m1_y
                     m0_uv_eff, m1_uv_eff = m0_uv, m1_uv
+                    mc0_y_eff, mc1_y_eff = mc0_y, mc1_y
+                    mc0_uv_eff, mc1_uv_eff = mc0_uv, mc1_uv
                     if seam_align and base_grids_360 is not None:
                         (
                             y0_w, y1_w, uv0_w, uv1_w,
                             w0_y_l, w1_y_l, w0_uv_l, w1_uv_l, valid_uv,
                             m0_y_w, m1_y_w, m0_uv_w, m1_uv_w,
+                            mc0_y_w, mc1_y_w, mc0_uv_w, mc1_uv_w,
                         ) = align_360_seam_local(
                             y0, y1, uv0, uv1, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
                             base_grids_360, m0_uv=m0_uv_f32, m1_uv=m1_uv_f32, feather_deg=5.0,
+                            mc0_uv=(mc0_uv_f32 if mask_expand > 0.0 else None),
+                            mc1_uv=(mc1_uv_f32 if mask_expand > 0.0 else None),
                         )
                         y0, y1 = y0_w.to(pix_dtype), y1_w.to(pix_dtype)
                         uv0, uv1 = uv0_w.to(pix_dtype), uv1_w.to(pix_dtype)
@@ -2257,12 +2323,22 @@ def render_vuze(
                         if m1_y_w is not None:
                             m1_y_eff = m1_y_w.to(pix_dtype)
                             m1_uv_eff = m1_uv_w.to(pix_dtype)
+                        if mask_expand > 0.0:
+                            if mc0_y_w is not None:
+                                mc0_y_eff = mc0_y_w.to(pix_dtype)
+                                mc0_uv_eff = mc0_uv_w.to(pix_dtype)
+                            if mc1_y_w is not None:
+                                mc1_y_eff = mc1_y_w.to(pix_dtype)
+                                mc1_uv_eff = mc1_uv_w.to(pix_dtype)
+                        else:
+                            mc0_y_eff, mc0_uv_eff = m0_y_eff, m0_uv_eff
+                            mc1_y_eff, mc1_uv_eff = m1_y_eff, m1_uv_eff
 
                     if repair_strength > 0.0:
-                        if m0_y_eff is not None:
-                            y0, uv0 = dehaze_360_lens(y0, uv0, m0_y_eff, m0_uv_eff, v0_y, strength=mask_strengths_360[0] * repair_strength)
-                        if m1_y_eff is not None:
-                            y1, uv1 = dehaze_360_lens(y1, uv1, m1_y_eff, m1_uv_eff, v1_y, strength=mask_strengths_360[1] * repair_strength)
+                        if mc0_y_eff is not None:
+                            y0, uv0 = dehaze_360_lens(y0, uv0, mc0_y_eff, mc0_uv_eff, v0_y, strength=mask_strengths_360[0] * repair_strength)
+                        if mc1_y_eff is not None:
+                            y1, uv1 = dehaze_360_lens(y1, uv1, mc1_y_eff, mc1_uv_eff, v1_y, strength=mask_strengths_360[1] * repair_strength)
 
                     out_y = w0_y * y0 + w1_y * y1
                     out_uv = w0_uv * uv0 + w1_uv * uv1
@@ -2272,7 +2348,7 @@ def render_vuze(
                             (m0_y_eff * w0_y).clamp(0.0, 1.0) if m0_y_eff is not None else None,
                             (m1_y_eff * w1_y).clamp(0.0, 1.0) if m1_y_eff is not None else None,
                         ]
-                        apply_360_temporal_repair(out_y, out_uv, m_rems, idx, temporal_states, repair_strength=repair_strength)
+                        apply_360_temporal_repair(out_y, out_uv, m_rems, idx, temporal_states, dirs_y, dirs_uv, repair_strength=repair_strength)
 
                     if denoise > 0.0:
                         out_y = bilateral_denoise(out_y, valid_y, denoise, is_chroma=False)
@@ -2426,6 +2502,7 @@ if __name__ == "__main__":
     ap.add_argument("--repair-stride", type=int, default=2, help="Pass 1 kovetes lepeskoze (1=minden frame, 2=gyorsabb)")
     ap.add_argument("--no-seam-align", action="store_true", help="360 mod: automata 4-DOF es lokalis vizszintes varrat-igazitas kikapcsolasa")
     ap.add_argument("--no-temporal-repair", action="store_true", help="360 mod: idobeli (temporalis) lencsefolt-potlas kikapcsolasa")
+    ap.add_argument("--mask-expand", type=float, default=36.0, help="360 mod: lencsefolt-maszk kiterjesztese a kulso fatyol-udvarra px-ben (alap: 36.0; 0=ki)")
     ap.add_argument("--northlock", type=int, choices=[0, 1], default=1, help="360 mod: iranytartas / World Lock (1=be [alap], 0=ki / koveto svenk)")
     ap.add_argument("--tag-only", choices=["mono", "left-right"], default=None, help="Csak VLC-kompatibilis spatial metadata beleirasa (rendereles nelkul)")
     args = ap.parse_args()
@@ -2465,4 +2542,5 @@ if __name__ == "__main__":
         seam_align=not args.no_seam_align,
         northlock=args.northlock,
         temporal_repair=not args.no_temporal_repair,
+        mask_expand=args.mask_expand,
     )

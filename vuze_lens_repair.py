@@ -9,6 +9,7 @@ import shutil
 import struct
 import argparse
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import yaml
 import torch
@@ -522,6 +523,26 @@ def crop_sensor_mask_for_video(sensor_mask_t, crop_xy, src_w, src_h):
     return out
 
 
+def expand_360_sensor_mask(mask_t, expand_px=36.0):
+    """Dilate + soften a 360 lens defect mask to cover outer optical scatter halos."""
+    if mask_t is None or expand_px <= 0.0:
+        return mask_t
+    scale = min(mask_t.shape[2], mask_t.shape[3]) / 2880.0
+    epx = float(expand_px) * scale
+    m_ds = F.avg_pool2d(mask_t.float(), 4, stride=4)
+    r_ds = max(1, int(round(epx / 4.0)))
+    yy, xx = torch.meshgrid(
+        torch.arange(-r_ds, r_ds + 1, device=mask_t.device, dtype=torch.float32),
+        torch.arange(-r_ds, r_ds + 1, device=mask_t.device, dtype=torch.float32),
+        indexing="ij",
+    )
+    disk = ((xx * xx + yy * yy) <= float(r_ds * r_ds) + 0.25).float().view(1, 1, 2 * r_ds + 1, 2 * r_ds + 1)
+    dil = (F.conv2d((m_ds > 0.12).float(), disk, padding=r_ds) > 0.5).float()
+    dil_soft = gaussian_blur(dil, max(1.5, r_ds * 1.25))
+    up = F.interpolate(dil_soft, size=mask_t.shape[2:], mode="bilinear", align_corners=False)
+    return torch.maximum(mask_t.float(), up).clamp(0.0, 1.0)
+
+
 def project_sensor_mask_to_equirect(sensor_mask_t, eye_w, eye_h, cam_cfg, R_pose=None, device=None):
     """Project full uncropped sensor mask into equirectangular eye [eye_h, eye_w]."""
     if device is None:
@@ -877,9 +898,9 @@ def apply_frame_repair_4p(ey, euv, g_y, idx, repair_states, strength_mult=1.0):
 # 360 temporal defect repair (for rotating North-Lock videos)
 # ---------------------------------------------------------------------------
 
-def _sensor_uv_to_rig_ray(u_s, v_s, cam_cfg):
+def _sensor_uv_to_rig_ray(u_s, v_s, cam_cfg, R_cam_override=None):
     K = np.array(cam_cfg["K"]["data"], dtype=np.float64).reshape(3, 3)
-    R_cam = np.array(cam_cfg["R"]["data"], dtype=np.float64).reshape(3, 3)
+    R_cam = np.array(R_cam_override, dtype=np.float64).reshape(3, 3) if R_cam_override is not None else np.array(cam_cfg["R"]["data"], dtype=np.float64).reshape(3, 3)
     fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
     k0, k1, k2, k3, k4 = [float(cam_cfg[f"DistortionCoeffs_{i}"]) for i in range(5)]
     dx = (float(u_s) - cx) / fx
@@ -896,19 +917,296 @@ def _sensor_uv_to_rig_ray(u_s, v_s, cam_cfg):
     return d_rig / (np.linalg.norm(d_rig) + 1e-12)
 
 
-def _grab_yuv_stream_frame(mp4_path, stream_idx, ts_sec, src_w, src_h, device):
-    raw = subprocess.check_output([
-        "ffmpeg", "-v", "error", "-ss", f"{max(0.0, ts_sec):.3f}",
-        "-i", mp4_path, "-map", f"0:v:{stream_idx}",
-        "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
-    ])
-    ys = src_w * src_h
-    expected = ys * 3 // 2
-    if len(raw) < expected:
-        return None, None
-    y = torch.from_numpy(np.frombuffer(raw[:ys], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
-    uv = torch.from_numpy(np.frombuffer(raw[ys:expected], dtype=np.uint8).copy()).view(1, 2, src_h // 2, src_w // 2).to(device).float() - 128.0
-    return y, uv
+def _tangent_basis_np(d_c):
+    """Build orthonormal (e_u, e_v) tangent basis on unit sphere matching equirect (+lon right, -lat down)."""
+    d_c = np.asarray(d_c, dtype=np.float64)
+    d_c = d_c / (np.linalg.norm(d_c) + 1e-12)
+    up = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    if abs(d_c[1]) < 0.98:
+        e_u = np.cross(d_c, up)
+    else:
+        e_u = np.cross(d_c, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+    e_u = e_u / (np.linalg.norm(e_u) + 1e-12)
+    e_v = np.cross(d_c, e_u)
+    e_v = e_v / (np.linalg.norm(e_v) + 1e-12)
+    return e_u, e_v
+
+
+def _build_tangent_rays(d_c, e_u, e_v, size_p, tan_max, device, scale_fov=1.0):
+    """Build [size_p, size_p, 3] unit rays on local gnomonic tangent plane around d_c."""
+    lin = ((torch.arange(size_p, device=device, dtype=torch.float32) + 0.5) / float(size_p) * 2.0 - 1.0) * float(scale_fov)
+    vv, uu = torch.meshgrid(lin, lin, indexing="ij")
+    dc_t = torch.tensor(d_c, device=device, dtype=torch.float32)
+    eu_t = torch.tensor(e_u, device=device, dtype=torch.float32)
+    ev_t = torch.tensor(e_v, device=device, dtype=torch.float32)
+    rays = dc_t + (uu * float(tan_max)).unsqueeze(-1) * eu_t + (vv * float(tan_max)).unsqueeze(-1) * ev_t
+    return rays / torch.linalg.norm(rays, dim=-1, keepdim=True).clamp(min=1e-9)
+
+
+def _sample_donor_to_tangent(don_y_t, don_m_t, don, rays_3d, out_w, out_h):
+    """Sample rolled donor equirect patch onto 3D tangent-plane rays."""
+    lon = torch.atan2(rays_3d[..., 0], rays_3d[..., 2])
+    lat = torch.asin((-rays_3d[..., 1]).clamp(-1.0, 1.0))
+    x_eq = ((lon / (2.0 * math.pi) + 0.5) * float(out_w) + float(don["shift_x"])) % float(out_w)
+    y_eq = (0.5 - lat / math.pi) * float(out_h)
+    pw = float(don["rx1"] - don["rx0"])
+    ph = float(don["ry1"] - don["ry0"])
+    gx = 2.0 * ((x_eq - float(don["rx0"]) + 0.5) / pw) - 1.0
+    gy = 2.0 * ((y_eq - float(don["ry0"]) + 0.5) / ph) - 1.0
+    in_b = (gx.abs() <= 0.995) & (gy.abs() <= 0.995)
+    grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
+    wy = F.grid_sample(don_y_t, grid, mode="bilinear", padding_mode="border", align_corners=False)
+    wm = F.grid_sample(don_m_t, grid, mode="bilinear", padding_mode="border", align_corners=False)
+    wm = torch.where(in_b.unsqueeze(0).unsqueeze(0), wm, torch.ones_like(wm))
+    return wy, wm
+
+
+def _make_tangent_match_ctx(device, p_trk=256, pad_t=64, tan_max=math.tan(math.radians(26.0))):
+    """Precompute static GPU grids once for 100% vectorized Phase 1C tangent-plane matching."""
+    p_src = p_trk + 2 * pad_t
+    scale_fov = float(p_src) / float(p_trk)
+    lin_src = ((torch.arange(p_src, device=device, dtype=torch.float32) + 0.5) / float(p_src) * 2.0 - 1.0) * (scale_fov * float(tan_max))
+    vv_src, uu_src = torch.meshgrid(lin_src, lin_src, indexing="ij")
+
+    dxs_165 = [float(dx) for _ in range(-5, 6) for dx in range(-7, 8)]
+    dys_165 = [float(dy) for dy in range(-5, 6) for _ in range(-7, 8)]
+    dx_grid_165 = torch.tensor(dxs_165, device=device, dtype=torch.float32)
+    dy_grid_165 = torch.tensor(dys_165, device=device, dtype=torch.float32)
+
+    h2 = p_trk // 2
+    yy_128, xx_128 = torch.meshgrid(
+        torch.arange(h2, device=device, dtype=torch.float32),
+        torch.arange(h2, device=device, dtype=torch.float32),
+        indexing="ij",
+    )
+    lin_n = (torch.arange(h2, device=device, dtype=torch.float32) + 0.5) / float(h2) * 2.0 - 1.0
+    vng_128, ung_128 = torch.meshgrid(lin_n, lin_n, indexing="ij")
+
+    ddxs = [float(dx) for _ in range(-4, 5, 2) for dx in range(-4, 5, 2)]
+    ddys = [float(dy) for dy in range(-4, 5, 2) for _ in range(-4, 5, 2)]
+    ddx_flat = torch.tensor(ddxs, device=device, dtype=torch.float32)
+    ddy_flat = torch.tensor(ddys, device=device, dtype=torch.float32)
+
+    lin_t = (torch.arange(p_trk, device=device, dtype=torch.float32) + 0.5) / float(p_trk) * 2.0 - 1.0
+    vt_256, ut_256 = torch.meshgrid(lin_t, lin_t, indexing="ij")
+    yy_256, xx_256 = torch.meshgrid(
+        torch.arange(p_trk, device=device, dtype=torch.float32),
+        torch.arange(p_trk, device=device, dtype=torch.float32),
+        indexing="ij",
+    )
+
+    return {
+        "p_trk": p_trk,
+        "pad_t": pad_t,
+        "p_src": p_src,
+        "uu_src": uu_src.unsqueeze(-1),
+        "vv_src": vv_src.unsqueeze(-1),
+        "dx_grid_165": dx_grid_165,
+        "dy_grid_165": dy_grid_165,
+        "xx_128": xx_128.unsqueeze(0),
+        "yy_128": yy_128.unsqueeze(0),
+        "ung_128": ung_128,
+        "vng_128": vng_128,
+        "ddx_25": ddx_flat.view(25, 1, 1),
+        "ddy_25": ddy_flat.view(25, 1, 1),
+        "ddx_flat": ddx_flat,
+        "ddy_flat": ddy_flat,
+        "ut_256": ut_256,
+        "vt_256": vt_256,
+        "xx_256": xx_256,
+        "yy_256": yy_256,
+        "eye3": torch.eye(3, device=device, dtype=torch.float32),
+    }
+
+
+def _match_tangent_pair(
+    y_tgt_t, m_tgt_t, don_y_t, don_m_t, don, d_c, e_u, e_v, out_w, out_h, device,
+    p_trk=256, pad_t=64, tan_max=math.tan(math.radians(26.0)), ctx=None,
+):
+    """100% GPU-vectorized tangent-plane alignment and quality scoring (no Python shift loops, no NumPy IRLS)."""
+    if ctx is None:
+        ctx = _make_tangent_match_ctx(device, p_trk=p_trk, pad_t=pad_t, tan_max=tan_max)
+    p_src = ctx["p_src"]
+
+    # Fast tangent-plane ray construction on GPU
+    dc_t = torch.tensor(d_c, device=device, dtype=torch.float32)
+    eu_t = torch.tensor(e_u, device=device, dtype=torch.float32)
+    ev_t = torch.tensor(e_v, device=device, dtype=torch.float32)
+    rays_src = dc_t + ctx["uu_src"] * eu_t + ctx["vv_src"] * ev_t
+    rays_src = rays_src / torch.linalg.norm(rays_src, dim=-1, keepdim=True).clamp(min=1e-9)
+    src_y, src_m = _sample_donor_to_tangent(don_y_t, don_m_t, don, rays_src, out_w, out_h)
+
+    # 1-shot GPU coarse ZNCC at 1/8 tangent resolution (32x32 vs 48x48, 165 shifts via strided unfold)
+    r8 = F.avg_pool2d(y_tgt_t, 8, 8)
+    s8 = F.avg_pool2d(src_y, 8, 8)
+    m8 = F.avg_pool2d(m_tgt_t, 8, 8)
+    k8 = r8.shape[2]
+    off8 = pad_t // 8
+
+    def bm8(t):
+        return F.avg_pool2d(F.pad(t, (2, 2, 2, 2), mode="replicate"), 5, stride=1)
+
+    rm8 = bm8(r8)
+    rstd8 = torch.sqrt((bm8(r8 * r8) - rm8 * rm8).clamp(min=1e-6))
+    sm8 = bm8(s8)
+    sstd8 = torch.sqrt((bm8(s8 * s8) - sm8 * sm8).clamp(min=1e-6))
+
+    s8_u = s8.unfold(2, k8, 1).unfold(3, k8, 1)[:, :, off8 - 5:off8 + 6, off8 - 7:off8 + 8, :, :].reshape(165, 1, k8, k8)
+    sm_u = sm8.unfold(2, k8, 1).unfold(3, k8, 1)[:, :, off8 - 5:off8 + 6, off8 - 7:off8 + 8, :, :].reshape(165, 1, k8, k8)
+    ss_u = sstd8.unfold(2, k8, 1).unfold(3, k8, 1)[:, :, off8 - 5:off8 + 6, off8 - 7:off8 + 8, :, :].reshape(165, 1, k8, k8)
+    corr_165 = (bm8(r8 * s8_u) - rm8 * sm_u) / (rstd8 * ss_u + 1e-6)
+    c8, best_idx8 = corr_165.max(dim=0, keepdim=True)
+    dx8 = ctx["dx_grid_165"][best_idx8]
+    dy8 = ctx["dy_grid_165"][best_idx8]
+
+    good8 = (m8 < 0.10) & (c8 > 0.62)
+    if int(good8.sum().item()) < 4:
+        return 0.0, None, None
+    dx0_px = float(torch.median(dx8[good8]).item()) * 8.0
+    dy0_px = float(torch.median(dy8[good8]).item()) * 8.0
+
+    # 1-shot GPU batched fine ZNCC at 1/2 tangent resolution (128x128 vs 192x192, 25 shifts)
+    r2 = F.avg_pool2d(y_tgt_t, 2, 2)
+    s2 = F.avg_pool2d(src_y, 2, 2)
+    m2 = F.avg_pool2d(m_tgt_t, 2, 2)
+    Hs, Ws = float(s2.shape[2]), float(s2.shape[3])
+
+    def bm2(t):
+        return F.avg_pool2d(F.pad(t, (4, 4, 4, 4), mode="replicate"), 9, stride=1)
+
+    rm2 = bm2(r2)
+    rstd2 = torch.sqrt((bm2(r2 * r2) - rm2 * rm2).clamp(min=1e-6))
+    bx_25 = (pad_t + dx0_px) * 0.5 + ctx["xx_128"] + ctx["ddx_25"]
+    by_25 = (pad_t + dy0_px) * 0.5 + ctx["yy_128"] + ctx["ddy_25"]
+    gx_25 = 2.0 * ((bx_25 + 0.5) / Ws) - 1.0
+    gy_25 = 2.0 * ((by_25 + 0.5) / Hs) - 1.0
+    sc_25 = F.grid_sample(s2.expand(25, -1, -1, -1), torch.stack([gx_25, gy_25], dim=-1), mode="bilinear", padding_mode="border", align_corners=False)
+    scm_25 = bm2(sc_25)
+    scs_25 = torch.sqrt((bm2(sc_25 * sc_25) - scm_25 * scm_25).clamp(min=1e-6))
+    corr_25 = (bm2(r2 * sc_25) - rm2 * scm_25) / (rstd2 * scs_25 + 1e-6)
+    best_c, best_k = corr_25.max(dim=0, keepdim=True)
+    dx_t = dx0_px + ctx["ddx_flat"][best_k[0, 0]] * 2.0
+    dy_t = dy0_px + ctx["ddy_flat"][best_k[0, 0]] * 2.0
+
+    # 100% GPU 3-DOF weighted Huber IRLS planar fit
+    m_g = m2[0, 0]
+    c_g = best_c[0, 0]
+    s_g = rstd2[0, 0]
+    w_t = (
+        ((1.0 - m_g.clamp(0.0, 1.0)) ** 3)
+        * (((c_g - 0.65) / 0.25).clamp(0.0, 1.0) ** 2)
+        * (((s_g - 3.5) / 10.0).clamp(0.0, 1.0) ** 2)
+        * (m_g < 0.10).float()
+    )
+    sel = w_t > 0.02
+    if int(sel.sum().item()) < 24:
+        return 0.0, None, None
+
+    u_s = ctx["ung_128"][sel]
+    v_s = ctx["vng_128"][sel]
+    X = torch.stack([torch.ones_like(u_s), u_s, v_s], dim=1)
+    wv = w_t[sel]
+    eye3 = ctx["eye3"]
+
+    def fit3_gpu(vals):
+        p = torch.stack([torch.median(vals), vals.new_zeros(()), vals.new_zeros(())])
+        for _ in range(3):
+            res = (vals - X @ p).abs()
+            hw = torch.where(res <= 2.0, torch.ones_like(res), 2.0 / res.clamp(min=1e-6))
+            ww = wv * hw
+            ws = ww.sum()
+            XtW = (X * ww.unsqueeze(1)).T
+            A = XtW @ X + 1e-4 * eye3
+            A[1, 1] = A[1, 1] + 0.08 * ws
+            A[2, 2] = A[2, 2] + 0.08 * ws
+            rhs = XtW @ vals
+            p = torch.linalg.solve(A, rhs)
+        return p
+
+    px_px = fit3_gpu(dx_t[sel])
+    py_px = fit3_gpu(dy_t[sel])
+
+    # Evaluate post-warp quality on target tangent patch (GPU)
+    dx_m = px_px[0] + px_px[1] * ctx["ut_256"] + px_px[2] * ctx["vt_256"]
+    dy_m = py_px[0] + py_px[1] * ctx["ut_256"] + py_px[2] * ctx["vt_256"]
+    p_src_f = float(p_src)
+    gx_w = 2.0 * ((pad_t + ctx["xx_256"] + dx_m + 0.5) / p_src_f) - 1.0
+    gy_w = 2.0 * ((pad_t + ctx["yy_256"] + dy_m + 0.5) / p_src_f) - 1.0
+    grid_w = torch.stack([gx_w, gy_w], dim=-1).unsqueeze(0)
+    w_y = F.grid_sample(src_y, grid_w, mode="bicubic", padding_mode="border", align_corners=False).clamp(0.0, 255.0)
+    w_m = F.grid_sample(src_m, grid_w, mode="bilinear", padding_mode="border", align_corners=False)
+
+    clean_don = (w_m < 0.08).float()
+    W_h = (m_tgt_t < 0.08).float() * clean_don
+    if float(W_h.sum().item()) < 80.0:
+        return 0.0, None, None
+
+    d_y = (gaussian_blur((y_tgt_t - w_y) * W_h, 20.0) / (gaussian_blur(W_h, 20.0) + 1e-4)).clamp(-35.0, 35.0)
+    ring_b = W_h > 0.5
+    a_r = y_tgt_t[ring_b]
+    b_r = (w_y + d_y)[ring_b]
+    std_a = float(a_r.std().item())
+    std_b = float(b_r.std().item())
+    if std_a < 1e-3 or std_b < 1e-3:
+        post_corr = 0.0
+    else:
+        a_c = a_r - a_r.mean()
+        b_c = b_r - b_r.mean()
+        post_corr = float(((a_c * b_c).sum() / (torch.sqrt((a_c * a_c).sum() * (b_c * b_c).sum()).clamp(min=1e-6))).item())
+    post_mae = float((a_r - b_r).abs().mean().item())
+    q_corr = max(0.0, min(1.0, (post_corr - 0.76) / 0.14))
+    scale_mae = max(20.0, 0.35 * std_a)
+    q_mae = max(0.0, min(1.0, (scale_mae - post_mae) / (0.50 * scale_mae)))
+    w_cur = q_corr * q_mae
+    if w_cur <= 0.0:
+        return 0.0, None, None
+    inv_half = 2.0 / float(p_trk)
+    px_norm = (px_px * inv_half).detach().cpu().numpy().astype(np.float64)
+    py_norm = (py_px * inv_half).detach().cpu().numpy().astype(np.float64)
+    if abs(float(px_norm[0])) > 0.20 or abs(float(py_norm[0])) > 0.20:
+        return 0.0, None, None
+    return float(w_cur), px_norm, py_norm
+
+
+def _smoothstep01(x):
+    x = x.clamp(0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _donor_covers_frame(don, cx_i, cy_i, out_w, margin=320.0):
+    x_r = (float(cx_i) + float(don["shift_x"])) % float(out_w)
+    return (
+        (float(don["rx0"]) + margin <= x_r <= float(don["rx1"]) - margin)
+        and (float(don["ry0"]) + margin <= float(cy_i) <= float(don["ry1"]) - margin)
+    )
+
+
+def _tangent_warp_grid(dirs_band, d_c_t, e_u_t, e_v_t, px, py, tan_max, don, out_w, out_h):
+    """Pure-GPU gnomonic tangent-plane warp grid with wide smoothstep edge feathering."""
+    z_p = (dirs_band * d_c_t).sum(dim=-1)
+    z_safe = z_p.clamp(min=0.1)
+    u_n = (dirs_band * e_u_t).sum(dim=-1) / (z_safe * tan_max)
+    v_n = (dirs_band * e_v_t).sum(dim=-1) / (z_safe * tan_max)
+    u_don = u_n + (px[0] + px[1] * u_n + px[2] * v_n)
+    v_don = v_n + (py[0] + py[1] * u_n + py[2] * v_n)
+    r_don = d_c_t + (u_don * tan_max).unsqueeze(-1) * e_u_t + (v_don * tan_max).unsqueeze(-1) * e_v_t
+    r_don = r_don / torch.linalg.norm(r_don, dim=-1, keepdim=True).clamp(min=1e-9)
+    lon_d = torch.atan2(r_don[..., 0], r_don[..., 2])
+    lat_d = torch.asin((-r_don[..., 1]).clamp(-1.0, 1.0))
+    x_eq_d = ((lon_d / (2.0 * math.pi) + 0.5) * float(out_w) + float(don["shift_x"])) % float(out_w)
+    y_eq_d = (0.5 - lat_d / math.pi) * float(out_h)
+    pw = float(don["rx1"] - don["rx0"])
+    ph = float(don["ry1"] - don["ry0"])
+    gx_d = 2.0 * ((x_eq_d - float(don["rx0"]) + 0.5) / pw) - 1.0
+    gy_d = 2.0 * ((y_eq_d - float(don["ry0"]) + 0.5) / ph) - 1.0
+    valid_cone = (
+        _smoothstep01((z_p - 0.35) / 0.15)
+        * _smoothstep01((1.0 - u_n.abs()) / 0.22)
+        * _smoothstep01((1.0 - v_n.abs()) / 0.22)
+        * _smoothstep01((0.995 - gx_d.abs()) / 0.12)
+        * _smoothstep01((0.995 - gy_d.abs()) / 0.12)
+    )
+    return torch.stack([gx_d, gy_d], dim=-1).unsqueeze(0), valid_cone.unsqueeze(0).unsqueeze(0)
 
 
 def prepare_360_temporal_donors(
@@ -935,8 +1233,9 @@ def prepare_360_temporal_donors(
     max_dt_sec=12.0,
     min_sep_deg=35.0,
     keyframe_step=10,
+    track_stride=None,
 ):
-    """Build compact CPU donor patches for rotating 360 clips; returns None immediately on static clips."""
+    """2-pass 3D spherical tangent-plane temporal repair planner (single sequential NVDEC Pass 1)."""
     if defect_profile is None or nb_frames < 20 or len(stab_mats) < 2:
         return None
 
@@ -947,183 +1246,511 @@ def prepare_360_temporal_donors(
     reuse_short_f = max(1, int(round(0.35 * fps)))
     reuse_long_f = max(1, int(round(2.0 * fps)))
     cand_idx = np.arange(0, nb_frames, max(1, int(keyframe_step)))
-    states = []
 
-    with torch.no_grad():
-        for d in defect_profile.get("defects", []):
-            ck = d.get("cam_key")
-            if ck == cams_info[0]["cam_key"]:
-                ci = 0
-            elif ck == cams_info[1]["cam_key"]:
-                ci = 1
-            else:
+    if track_stride is None:
+        if nb_frames <= 300:
+            track_stride = 1
+        elif nb_frames <= 600:
+            track_stride = 2
+        elif nb_frames <= 2500:
+            track_stride = 3
+        else:
+            track_stride = 4
+    track_stride = max(1, int(track_stride))
+
+    P_TRK = 256
+    PAD_T = 64
+    TAN_MAX = math.tan(math.radians(26.0))
+
+    # --- Phase 1A: 3D trajectory & donor schedule (CPU, 0 ffmpeg calls) ---
+    plans = []
+    all_unique_donors = set()
+    needed_track_frames = set()
+    R_cams_cpu = cam_params["R_cams"].detach().cpu().numpy()
+
+    for d in defect_profile.get("defects", []):
+        ck = d.get("cam_key")
+        if ck == cams_info[0]["cam_key"]:
+            ci = 0
+        elif ck == cams_info[1]["cam_key"]:
+            ci = 1
+        else:
+            continue
+        if raw_masks_360[ci] is None:
+            continue
+        uv_c = d.get("sensor_center_uv")
+        if not uv_c or len(uv_c) < 2:
+            continue
+
+        d_def_rig = _sensor_uv_to_rig_ray(uv_c[0], uv_c[1], cam_set[ck], R_cam_override=R_cams_cpu[ci])
+        d_world = np.empty((nb_frames, 3), dtype=np.float64)
+        e_u_all = np.empty((nb_frames, 3), dtype=np.float64)
+        e_v_all = np.empty((nb_frames, 3), dtype=np.float64)
+        for i in range(nb_frames):
+            dw = stab_mats[min(i, len(stab_mats) - 1)].T @ d_def_rig
+            dw /= (np.linalg.norm(dw) + 1e-12)
+            d_world[i] = dw
+            e_u_all[i], e_v_all[i] = _tangent_basis_np(dw)
+
+        lons = np.arctan2(d_world[:, 0], d_world[:, 2])
+        lats = np.arcsin(np.clip(-d_world[:, 1], -1.0, 1.0))
+        cx_all = ((lons / (2.0 * math.pi) + 0.5) * out_w) % out_w
+        cy_all = (0.5 - lats / math.pi) * out_h
+
+        d_cand = d_world[cand_idx]
+        donor_pairs = np.full((nb_frames, 2), -1, dtype=np.int32)
+
+        def _pick_dir_donor(i, mask_dir, prev_j):
+            if not np.any(mask_dir):
+                return -1
+            sub_c = cand_idx[mask_dir]
+            dots = np.clip(d_cand[mask_dir] @ d_world[i], -1.0, 1.0)
+            angs = np.rad2deg(np.arccos(dots))
+            sep_ok = angs >= float(min_sep_deg)
+            if not np.any(sep_ok):
+                return -1
+            ok_idx = sub_c[sep_ok]
+            dists = np.abs(ok_idx - i)
+            best_pos = int(np.argmin(dists))
+            best_j = int(ok_idx[best_pos])
+            best_dt = int(dists[best_pos])
+            if prev_j >= 0:
+                prev_m = ok_idx == prev_j
+                eff_tol = reuse_short_f if best_dt <= short_dt_f else reuse_long_f
+                if np.any(prev_m) and abs(prev_j - i) <= best_dt + eff_tol:
+                    return prev_j
+            return best_j
+
+        prev_past = -1
+        prev_fut = -1
+        for i in range(nb_frames):
+            dt_signed = cand_idx - i
+            past_mask = (dt_signed < 0) & ((-dt_signed) <= max_dt_f)
+            fut_mask = (dt_signed > 0) & (dt_signed <= max_dt_f)
+            jp = _pick_dir_donor(i, past_mask, prev_past)
+            jf = _pick_dir_donor(i, fut_mask, prev_fut)
+            prev_past = jp
+            prev_fut = jf
+            chosen = []
+            if jp >= 0:
+                chosen.append(jp)
+            if jf >= 0 and jf != jp:
+                chosen.append(jf)
+            chosen.sort(key=lambda x: abs(x - i))
+            for k_i, cj in enumerate(chosen[:2]):
+                donor_pairs[i, k_i] = int(cj)
+
+        has_any = (donor_pairs[:, 0] >= 0) | (donor_pairs[:, 1] >= 0)
+        if not np.any(has_any):
+            continue
+
+        unique_donors = sorted(int(x) for x in set(donor_pairs[donor_pairs >= 0].tolist()))
+        donor_bboxes = {}
+        for j in unique_donors:
+            tgt_i = np.nonzero((donor_pairs[:, 0] == j) | (donor_pairs[:, 1] == j))[0]
+            ang_x = cx_all[tgt_i] * (2.0 * math.pi / out_w)
+            cx_m = (math.atan2(float(np.sin(ang_x).mean()), float(np.cos(ang_x).mean())) % (2.0 * math.pi)) / (2.0 * math.pi) * out_w
+            shift_x = (out_w // 2 - int(round(cx_m))) & ~1
+            dx_wrap = (cx_all[tgt_i] - cx_m + 0.5 * out_w) % out_w - 0.5 * out_w
+            max_dx_px = float(np.max(np.abs(dx_wrap))) if len(dx_wrap) else 0.0
+            half_w = min(out_w // 2 - 2, max(720, int(math.ceil(max_dx_px)) + 640))
+            rx0 = max(0, (out_w // 2 - half_w) & ~1)
+            rx1 = min(out_w & ~1, (out_w // 2 + half_w) & ~1)
+            ry0 = max(0, (int(np.floor(cy_all[tgt_i].min())) - 600) & ~1)
+            ry1 = min(out_h & ~1, (int(np.ceil(cy_all[tgt_i].max())) + 600) & ~1)
+            if rx1 - rx0 < 128 or ry1 - ry0 < 128:
                 continue
-            if raw_masks_360[ci] is None:
-                continue
-            uv_c = d.get("sensor_center_uv")
-            if not uv_c or len(uv_c) < 2:
-                continue
+            donor_bboxes[j] = (int(shift_x), int(rx0), int(rx1), int(ry0), int(ry1))
+            all_unique_donors.add(j)
 
-            d_def_rig = _sensor_uv_to_rig_ray(uv_c[0], uv_c[1], cam_set[ck])
-            d_world = np.empty((nb_frames, 3), dtype=np.float64)
-            for i in range(nb_frames):
-                dw = stab_mats[min(i, len(stab_mats) - 1)].T @ d_def_rig
-                d_world[i] = dw / (np.linalg.norm(dw) + 1e-12)
+        if not donor_bboxes:
+            continue
 
-            d_cand = d_world[cand_idx]
-            donor_pairs = np.full((nb_frames, 2), -1, dtype=np.int32)
-            # Equirect center (cx, cy) per frame for union patch bbox
-            lons = np.arctan2(d_world[:, 0], d_world[:, 2])
-            lats = np.arcsin(np.clip(-d_world[:, 1], -1.0, 1.0))
-            cx_all = ((lons / (2.0 * math.pi) + 0.5) * out_w) % out_w
-            cy_all = (0.5 - lats / math.pi) * out_h
+        track_frames = set(int(i) for i in range(0, nb_frames, track_stride) if has_any[i])
+        if nb_frames - 1 > 0 and has_any[nb_frames - 1]:
+            track_frames.add(nb_frames - 1)
+        needed_track_frames.update(track_frames)
+        plans.append({
+            "id": d.get("id", ck),
+            "cam_idx": ci,
+            "strength": float(d.get("strength", 1.15)),
+            "d_world": d_world,
+            "e_u_all": e_u_all,
+            "e_v_all": e_v_all,
+            "cx_all": cx_all,
+            "cy_all": cy_all,
+            "lats": lats,
+            "donor_pairs": donor_pairs,
+            "donor_bboxes": donor_bboxes,
+            "track_frames": sorted(track_frames),
+            "donors": {},
+            "target_patches": {},
+        })
 
-            def _pick_dir_donor(i, mask_dir, prev_j):
-                if not np.any(mask_dir):
-                    return -1
-                sub_c = cand_idx[mask_dir]
-                dots = np.clip(d_cand[mask_dir] @ d_world[i], -1.0, 1.0)
-                angs = np.rad2deg(np.arccos(dots))
-                sep_ok = angs >= float(min_sep_deg)
-                if not np.any(sep_ok):
-                    return -1
-                ok_idx = sub_c[sep_ok]
-                dists = np.abs(ok_idx - i)
-                best_pos = int(np.argmin(dists))
-                best_j = int(ok_idx[best_pos])
-                best_dt = int(dists[best_pos])
-                if prev_j >= 0:
-                    prev_m = ok_idx == prev_j
-                    eff_tol = reuse_short_f if best_dt <= short_dt_f else reuse_long_f
-                    if np.any(prev_m) and abs(prev_j - i) <= best_dt + eff_tol:
-                        return prev_j
-                return best_j
+    if not plans:
+        return None
 
-            prev_past = -1
-            prev_fut = -1
-            for i in range(nb_frames):
-                dt_signed = cand_idx - i
-                past_mask = (dt_signed < 0) & ((-dt_signed) <= max_dt_f)
-                fut_mask = (dt_signed > 0) & (dt_signed <= max_dt_f)
-                jp = _pick_dir_donor(i, past_mask, prev_past)
-                jf = _pick_dir_donor(i, fut_mask, prev_fut)
-                prev_past = jp
-                prev_fut = jf
-                chosen = []
-                if jp >= 0:
-                    chosen.append(jp)
-                if jf >= 0 and jf != jp:
-                    chosen.append(jf)
-                chosen.sort(key=lambda x: abs(x - i))
-                for k_i, cj in enumerate(chosen[:2]):
-                    donor_pairs[i, k_i] = int(cj)
+    # --- Phase 1B: Single sequential NVDEC decode pass ---
+    hw_dec = ["-hwaccel", "cuda"] if device.type == "cuda" else []
+    ys = src_w * src_h
+    frame_bytes = ys * 3 // 2
+    dec0 = subprocess.Popen(
+        ["ffmpeg", "-v", "error"] + hw_dec + [
+            "-i", mp4_path, "-map", f"0:v:{cam0['stream_idx']}",
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    dec1 = subprocess.Popen(
+        ["ffmpeg", "-v", "error"] + hw_dec + [
+            "-i", mp4_path, "-map", f"0:v:{cam1['stream_idx']}",
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+        ],
+        stdout=subprocess.PIPE,
+    )
 
-            valid_frames = int(np.sum((donor_pairs[:, 0] >= 0) | (donor_pairs[:, 1] >= 0)))
-            if valid_frames == 0:
-                continue
+    try:
+        with torch.no_grad(), ThreadPoolExecutor(max_workers=2) as pool:
+            for fi in range(nb_frames):
+                f0 = pool.submit(dec0.stdout.read, frame_bytes)
+                f1 = pool.submit(dec1.stdout.read, frame_bytes)
+                b0 = f0.result()
+                b1 = f1.result()
+                if len(b0) < frame_bytes or len(b1) < frame_bytes:
+                    break
 
-            unique_donors = sorted(
-                int(x) for x in set(donor_pairs[donor_pairs >= 0].tolist())
-            )
-            donors = {}
-            for j in unique_donors:
-                tgt_i = np.nonzero((donor_pairs[:, 0] == j) | (donor_pairs[:, 1] == j))[0]
-                ang_x = cx_all[tgt_i] * (2.0 * math.pi / out_w)
-                cx_m = (math.atan2(float(np.sin(ang_x).mean()), float(np.cos(ang_x).mean())) % (2.0 * math.pi)) / (2.0 * math.pi) * out_w
-                shift_x = (out_w // 2 - int(round(cx_m))) & ~1
-                dx_wrap = (cx_all[tgt_i] - cx_m + 0.5 * out_w) % out_w - 0.5 * out_w
-                max_dx_px = float(np.max(np.abs(dx_wrap))) if len(dx_wrap) else 0.0
-                half_w = min(out_w // 2 - 2, max(620, int(math.ceil(max_dx_px)) + 580))
-                rx0 = max(0, (out_w // 2 - half_w) & ~1)
-                rx1 = min(out_w & ~1, (out_w // 2 + half_w) & ~1)
-                ry0 = max(0, (int(np.floor(cy_all[tgt_i].min())) - 560) & ~1)
-                ry1 = min(out_h & ~1, (int(np.ceil(cy_all[tgt_i].max())) + 560) & ~1)
-                if rx1 - rx0 < 128 or ry1 - ry0 < 128:
+                need_don = fi in all_unique_donors
+                need_trk = fi in needed_track_frames
+                if not need_don and not need_trk:
                     continue
 
-                y0_s, u0_s = _grab_yuv_stream_frame(mp4_path, cam0["stream_idx"], j / fps, src_w, src_h, device)
-                y1_s, u1_s = _grab_yuv_stream_frame(mp4_path, cam1["stream_idx"], j / fps, src_w, src_h, device)
-                if y0_s is None or y1_s is None:
-                    continue
+                y0_s = torch.from_numpy(np.frombuffer(b0[:ys], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
+                y1_s = torch.from_numpy(np.frombuffer(b1[:ys], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
+                Rm_gpu = torch.from_numpy(stab_mats[min(fi, len(stab_mats) - 1)]).to(device)
+                rs_gpu = torch.from_numpy(rs_rotvecs[min(fi, len(rs_rotvecs) - 1)]).to(device) if rs_rotvecs is not None else None
 
-                Rm_gpu = torch.from_numpy(stab_mats[min(j, len(stab_mats) - 1)]).to(device)
-                rs_gpu = torch.from_numpy(rs_rotvecs[min(j, len(rs_rotvecs) - 1)]).to(device) if rs_rotvecs is not None else None
-                g_y_b, v_y_b, g_uv_b, th_uv_b, v_uv_b, vs_uv_b = project_360_fn(
-                    dirs_uv, cam_params, src_w, src_h, Rm_gpu, rs_gpu, inv_dist=inv_dist_360
-                )
-                m0_uv = F.grid_sample(raw_masks_360[0], g_uv_b[0:1], mode="bilinear", padding_mode="zeros", align_corners=False) if raw_masks_360[0] is not None else None
-                m1_uv = F.grid_sample(raw_masks_360[1], g_uv_b[1:2], mode="bilinear", padding_mode="zeros", align_corners=False) if raw_masks_360[1] is not None else None
-                w0_uv, w1_uv, _ = blend_weights_fn(
-                    th_uv_b[0:1], v_uv_b[0:1], vs_uv_b[0:1],
-                    th_uv_b[1:2], v_uv_b[1:2], vs_uv_b[1:2],
-                    feather_deg=5.0, mask0=m0_uv, mask1=m1_uv,
-                )
-                w0_y = F.interpolate(w0_uv, scale_factor=2, mode="bilinear", align_corners=False)
-                w1_y = F.interpolate(w1_uv, scale_factor=2, mode="bilinear", align_corners=False)
-
-                ey = F.grid_sample(torch.cat([y0_s, y1_s], dim=0), g_y_b, mode="bicubic", padding_mode="zeros", align_corners=False)
-                euv = F.grid_sample(torch.cat([u0_s, u1_s], dim=0), g_uv_b, mode="bicubic", padding_mode="zeros", align_corners=False).clamp(-128.0, 127.0) + 128.0
-                y0_e, y1_e = ey[0:1], ey[1:2]
-                uv0_e, uv1_e = euv[0:1], euv[1:2]
-
-                ov_uv = v_uv_b[0:1] & v_uv_b[1:2] & (m0_uv < 0.1 if m0_uv is not None else True) & (m1_uv < 0.1 if m1_uv is not None else True)
-                ov_f = ov_uv.float()
-                cnt = ov_f.sum()
-                if float(cnt.item()) > 0.5:
-                    dy_c = (((F.avg_pool2d(y0_e, 2, 2) - F.avg_pool2d(y1_e, 2, 2)) * ov_f).sum() / cnt).clamp(-25.0, 25.0)
-                    y0_e = y0_e - 0.5 * dy_c
-                    y1_e = y1_e + 0.5 * dy_c
-                    duv_c = (((uv0_e - uv1_e) * ov_f).sum(dim=(2, 3), keepdim=True) / cnt).clamp(-15.0, 15.0)
-                    uv0_e = uv0_e - 0.5 * duv_c
-                    uv1_e = uv1_e + 0.5 * duv_c
-
-                oy = (w0_y * y0_e + w1_y * y1_e).clamp(0.0, 255.0)
-                ouv = (w0_uv * uv0_e + w1_uv * uv1_e).clamp(0.0, 255.0)
-                m_don_uv = None
-                if m0_uv is not None:
-                    m_don_uv = (m0_uv * w0_uv).clamp(0.0, 1.0)
-                if m1_uv is not None:
-                    m1_w = (m1_uv * w1_uv).clamp(0.0, 1.0)
-                    m_don_uv = m1_w if m_don_uv is None else torch.maximum(m_don_uv, m1_w)
-                m_don_y = F.interpolate(m_don_uv, scale_factor=2, mode="bilinear", align_corners=False) if m_don_uv is not None else torch.zeros_like(oy)
-
-                # Circularly roll row band so wraparound never clips donor patch
-                oy_r = torch.roll(oy[:, :, ry0:ry1, :], shift_x, dims=3)[:, :, :, rx0:rx1]
-                ouv_r = torch.roll(ouv[:, :, ry0 // 2:ry1 // 2, :], shift_x // 2, dims=3)[:, :, :, rx0 // 2:rx1 // 2]
-                m_r = torch.roll(m_don_y[:, :, ry0:ry1, :], shift_x, dims=3)[:, :, :, rx0:rx1]
-
-                donors[j] = {
-                    "y_u8": oy_r[0, 0].round().clamp(0, 255).to(torch.uint8).cpu().numpy(),
-                    "uv_u8": ouv_r[0].round().clamp(0, 255).to(torch.uint8).cpu().numpy(),
-                    "m_u8": (m_r[0, 0] * 255.0).round().clamp(0, 255).to(torch.uint8).cpu().numpy(),
-                    "shift_x": int(shift_x),
-                    "rx0": int(rx0), "rx1": int(rx1),
-                    "ry0": int(ry0), "ry1": int(ry1),
-                }
-
-            if donors:
-                for i in range(nb_frames):
-                    for k_i in range(2):
-                        if donor_pairs[i, k_i] >= 0 and int(donor_pairs[i, k_i]) not in donors:
-                            donor_pairs[i, k_i] = -1
-                kept_frames = int(np.sum((donor_pairs[:, 0] >= 0) | (donor_pairs[:, 1] >= 0)))
-                if kept_frames > 0:
-                    states.append({
-                        "id": d.get("id", ck),
-                        "cam_idx": ci,
-                        "strength": float(d.get("strength", 1.15)),
-                        "donor_pairs": donor_pairs,
-                        "donors": donors,
-                        "w_ema": 0.0,
-                        "last_donor": -1,
-                        "px_ema": None,
-                        "py_ema": None,
-                        "gpu_cache": {},
-                    })
-                    print(
-                        f"360 temporalis javitas ({d.get('id', ck)}): {kept_frames}/{nb_frames} kepkocka, "
-                        f"{len(donors)} egyedi donor ({time.perf_counter() - t0:.1f}s)"
+                if need_don:
+                    u0_s = torch.from_numpy(np.frombuffer(b0[ys:frame_bytes], dtype=np.uint8).copy()).view(1, 2, src_h // 2, src_w // 2).to(device).float() - 128.0
+                    u1_s = torch.from_numpy(np.frombuffer(b1[ys:frame_bytes], dtype=np.uint8).copy()).view(1, 2, src_h // 2, src_w // 2).to(device).float() - 128.0
+                    g_y_b, v_y_b, g_uv_b, th_uv_b, v_uv_b, vs_uv_b = project_360_fn(
+                        dirs_uv, cam_params, src_w, src_h, Rm_gpu, rs_gpu, inv_dist=inv_dist_360
                     )
+                    m0_uv = F.grid_sample(raw_masks_360[0], g_uv_b[0:1], mode="bilinear", padding_mode="zeros", align_corners=False) if raw_masks_360[0] is not None else None
+                    m1_uv = F.grid_sample(raw_masks_360[1], g_uv_b[1:2], mode="bilinear", padding_mode="zeros", align_corners=False) if raw_masks_360[1] is not None else None
+                    w0_uv, w1_uv, _ = blend_weights_fn(
+                        th_uv_b[0:1], v_uv_b[0:1], vs_uv_b[0:1],
+                        th_uv_b[1:2], v_uv_b[1:2], vs_uv_b[1:2],
+                        feather_deg=5.0, mask0=m0_uv, mask1=m1_uv,
+                    )
+                    w0_y = F.interpolate(w0_uv, scale_factor=2, mode="bilinear", align_corners=False)
+                    w1_y = F.interpolate(w1_uv, scale_factor=2, mode="bilinear", align_corners=False)
+
+                    ey = F.grid_sample(torch.cat([y0_s, y1_s], dim=0), g_y_b, mode="bicubic", padding_mode="zeros", align_corners=False)
+                    euv = F.grid_sample(torch.cat([u0_s, u1_s], dim=0), g_uv_b, mode="bicubic", padding_mode="zeros", align_corners=False).clamp(-128.0, 127.0) + 128.0
+                    y0_e, y1_e = ey[0:1], ey[1:2]
+                    uv0_e, uv1_e = euv[0:1], euv[1:2]
+
+                    ov_uv = v_uv_b[0:1] & v_uv_b[1:2] & (m0_uv < 0.1 if m0_uv is not None else True) & (m1_uv < 0.1 if m1_uv is not None else True)
+                    ov_f = ov_uv.float()
+                    cnt = ov_f.sum()
+                    if float(cnt.item()) > 0.5:
+                        dy_c = (((F.avg_pool2d(y0_e, 2, 2) - F.avg_pool2d(y1_e, 2, 2)) * ov_f).sum() / cnt).clamp(-25.0, 25.0)
+                        y0_e = y0_e - 0.5 * dy_c
+                        y1_e = y1_e + 0.5 * dy_c
+                        duv_c = (((uv0_e - uv1_e) * ov_f).sum(dim=(2, 3), keepdim=True) / cnt).clamp(-15.0, 15.0)
+                        uv0_e = uv0_e - 0.5 * duv_c
+                        uv1_e = uv1_e + 0.5 * duv_c
+
+                    oy = (w0_y * y0_e + w1_y * y1_e).clamp(0.0, 255.0)
+                    ouv = (w0_uv * uv0_e + w1_uv * uv1_e).clamp(0.0, 255.0)
+                    m_don_uv = None
+                    if m0_uv is not None:
+                        m_don_uv = (m0_uv * w0_uv).clamp(0.0, 1.0)
+                    if m1_uv is not None:
+                        m1_w = (m1_uv * w1_uv).clamp(0.0, 1.0)
+                        m_don_uv = m1_w if m_don_uv is None else torch.maximum(m_don_uv, m1_w)
+                    m_don_y = F.interpolate(m_don_uv, scale_factor=2, mode="bilinear", align_corners=False) if m_don_uv is not None else torch.zeros_like(oy)
+
+                    for pl in plans:
+                        bb = pl["donor_bboxes"].get(fi)
+                        if bb is None:
+                            continue
+                        sx, rx0, rx1, ry0, ry1 = bb
+                        oy_r = torch.roll(oy[:, :, ry0:ry1, :], sx, dims=3)[:, :, :, rx0:rx1]
+                        ouv_r = torch.roll(ouv[:, :, ry0 // 2:ry1 // 2, :], sx // 2, dims=3)[:, :, :, rx0 // 2:rx1 // 2]
+                        m_r = torch.roll(m_don_y[:, :, ry0:ry1, :], sx, dims=3)[:, :, :, rx0:rx1]
+                        pl["donors"][fi] = {
+                            "y_u8": oy_r[0, 0].round().clamp(0, 255).to(torch.uint8).cpu().numpy(),
+                            "uv_u8": ouv_r[0].round().clamp(0, 255).to(torch.uint8).cpu().numpy(),
+                            "m_u8": (m_r[0, 0] * 255.0).round().clamp(0, 255).to(torch.uint8).cpu().numpy(),
+                            "shift_x": sx, "rx0": rx0, "rx1": rx1, "ry0": ry0, "ry1": ry1,
+                        }
+
+                if need_trk:
+                    for pl in plans:
+                        row = pl["donor_pairs"][fi]
+                        if (row[0] < 0 and row[1] < 0) or (fi % track_stride != 0 and fi != nb_frames - 1):
+                            continue
+                        rays_uv_t = _build_tangent_rays(pl["d_world"][fi], pl["e_u_all"][fi], pl["e_v_all"][fi], P_TRK // 2, TAN_MAX, device)
+                        gy_t, _, guv_t, th_t, vuv_t, vs_t = project_360_fn(
+                            rays_uv_t, cam_params, src_w, src_h, Rm_gpu, rs_gpu, inv_dist=inv_dist_360
+                        )
+                        m0_t = F.grid_sample(raw_masks_360[0], guv_t[0:1], mode="bilinear", padding_mode="zeros", align_corners=False) if raw_masks_360[0] is not None else None
+                        m1_t = F.grid_sample(raw_masks_360[1], guv_t[1:2], mode="bilinear", padding_mode="zeros", align_corners=False) if raw_masks_360[1] is not None else None
+                        w0_t, w1_t, _ = blend_weights_fn(
+                            th_t[0:1], vuv_t[0:1], vs_t[0:1],
+                            th_t[1:2], vuv_t[1:2], vs_t[1:2],
+                            feather_deg=5.0, mask0=m0_t, mask1=m1_t,
+                        )
+                        w0_ty = F.interpolate(w0_t, scale_factor=2, mode="bilinear", align_corners=False)
+                        w1_ty = F.interpolate(w1_t, scale_factor=2, mode="bilinear", align_corners=False)
+                        ey_t = F.grid_sample(torch.cat([y0_s, y1_s], dim=0), gy_t, mode="bilinear", padding_mode="zeros", align_corners=False)
+                        oy_t = (w0_ty * ey_t[0:1] + w1_ty * ey_t[1:2]).clamp(0.0, 255.0)
+                        ci = pl["cam_idx"]
+                        m_ci = (m0_t * w0_t) if ci == 0 else (m1_t * w1_t)
+                        m_ci_y = F.interpolate(m_ci.clamp(0.0, 1.0), scale_factor=2, mode="bilinear", align_corners=False)
+                        pl["target_patches"][fi] = (
+                            oy_t[0, 0].round().clamp(0, 255).to(torch.uint8).cpu().numpy(),
+                            (m_ci_y[0, 0] * 255.0).round().clamp(0, 255).to(torch.uint8).cpu().numpy(),
+                        )
+    finally:
+        for p in (dec0, dec1):
+            if p.poll() is None:
+                p.terminate()
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
+            p.wait()
+
+    t_dec = time.perf_counter() - t0
+
+    # --- Phase 1C: 100% GPU-vectorized tangent-plane alignment & bidirectional smoothing ---
+    match_ctx = _make_tangent_match_ctx(device, p_trk=P_TRK, pad_t=PAD_T, tan_max=TAN_MAX)
+    states = []
+    with torch.no_grad():
+        for pl in plans:
+            donors = pl["donors"]
+            if not donors:
+                continue
+            gpu_don_tmp = {}
+            tr_idx = []
+            tr_w = []
+            tr_j = []
+            tr_px = []
+            tr_py = []
+            prev_j = -1
+
+            def get_don_tmp(j):
+                e = gpu_don_tmp.get(j)
+                if e is None:
+                    if len(gpu_don_tmp) >= 64:
+                        gpu_don_tmp.pop(next(iter(gpu_don_tmp)), None)
+                    dn = donors[j]
+                    e = (
+                        torch.from_numpy(dn["y_u8"]).unsqueeze(0).unsqueeze(0).to(device).float(),
+                        torch.from_numpy(dn["m_u8"]).unsqueeze(0).unsqueeze(0).to(device).float() / 255.0,
+                    )
+                    gpu_don_tmp[j] = e
+                return e
+
+            for fi in pl["track_frames"]:
+                tp = pl["target_patches"].get(fi)
+                if tp is None:
+                    continue
+                row = pl["donor_pairs"][fi]
+                cands = [int(x) for x in row if int(x) >= 0 and int(x) in donors]
+                d_c = pl["d_world"][fi]
+                e_u = pl["e_u_all"][fi]
+                e_v = pl["e_v_all"][fi]
+                prev_sticky = False
+                if prev_j >= 0 and prev_j in donors and abs(prev_j - fi) <= max_dt_f:
+                    ang_prev = math.degrees(math.acos(float(np.clip(pl["d_world"][prev_j] @ d_c, -1.0, 1.0))))
+                    if ang_prev >= float(min_sep_deg) and _donor_covers_frame(donors[prev_j], pl["cx_all"][fi], pl["cy_all"][fi], out_w):
+                        cands = [prev_j] + [x for x in cands if x != prev_j]
+                        prev_sticky = True
+
+                if not cands:
+                    tr_idx.append(fi)
+                    tr_w.append(0.0)
+                    tr_j.append(-1)
+                    tr_px.append(None)
+                    tr_py.append(None)
+                    prev_j = -1
+                    continue
+
+                yt_t = torch.from_numpy(tp[0]).unsqueeze(0).unsqueeze(0).to(device).float()
+                mt_t = torch.from_numpy(tp[1]).unsqueeze(0).unsqueeze(0).to(device).float() / 255.0
+
+                dy0, dm0 = get_don_tmp(cands[0])
+                w0, px0, py0 = _match_tangent_pair(
+                    yt_t, mt_t, dy0, dm0, donors[cands[0]], d_c, e_u, e_v, out_w, out_h, device,
+                    p_trk=P_TRK, pad_t=PAD_T, tan_max=TAN_MAX, ctx=match_ctx,
+                )
+                best_j, best_w, best_px, best_py = cands[0], w0, px0, py0
+                keep_thresh = 0.45 if prev_sticky else 0.60
+                if best_w < keep_thresh and len(cands) > 1:
+                    switch_bonus = 0.22 if (prev_sticky and best_w > 0.0) else 0.0
+                    for alt_j in cands[1:]:
+                        dy_a, dm_a = get_don_tmp(alt_j)
+                        w_a, px_a, py_a = _match_tangent_pair(
+                            yt_t, mt_t, dy_a, dm_a, donors[alt_j], d_c, e_u, e_v, out_w, out_h, device,
+                            p_trk=P_TRK, pad_t=PAD_T, tan_max=TAN_MAX, ctx=match_ctx,
+                        )
+                        if w_a > best_w + switch_bonus:
+                            best_j, best_w, best_px, best_py = alt_j, w_a, px_a, py_a
+                            switch_bonus = 0.0
+
+                tr_idx.append(fi)
+                tr_w.append(best_w)
+                if best_w > 0.0 and best_px is not None:
+                    tr_j.append(best_j)
+                    tr_px.append(best_px)
+                    tr_py.append(best_py)
+                    prev_j = best_j
+                else:
+                    tr_j.append(-1)
+                    tr_px.append(None)
+                    tr_py.append(None)
+                    prev_j = -1
+
+            # Free raw target patches immediately
+            pl["target_patches"].clear()
+            gpu_don_tmp.clear()
+
+            if not tr_idx:
+                continue
+
+            tr_idx_np = np.array(tr_idx, dtype=np.float64)
+            tr_w_np = np.array(tr_w, dtype=np.float64)
+            all_i = np.arange(nb_frames, dtype=np.float64)
+            w_raw = np.interp(all_i, tr_idx_np, tr_w_np)
+            # Wider zero-phase bidirectional Gaussian smoothing + short/weak burst suppression
+            w_smooth = gaussian_smooth_1d(w_raw, sigma=6.0)
+            w_smooth[w_smooth < 0.03] = 0.0
+            ri = 0
+            while ri < nb_frames:
+                if w_smooth[ri] < 0.03:
+                    ri += 1
+                    continue
+                r_end = ri
+                while r_end + 1 < nb_frames and w_smooth[r_end + 1] >= 0.03:
+                    r_end += 1
+                run_len = r_end - ri + 1
+                run_max = float(np.max(w_smooth[ri:r_end + 1]))
+                if run_len < 20 or run_max < 0.30:
+                    w_smooth[ri:r_end + 1] = 0.0
+                ri = r_end + 1
+
+            # Group consecutive valid tracked frames sharing the same donor j into smoothed runs
+            runs = []
+            k = 0
+            n_tr = len(tr_idx)
+            while k < n_tr:
+                jk = tr_j[k]
+                if jk < 0:
+                    k += 1
+                    continue
+                k_end = k
+                while k_end + 1 < n_tr and tr_j[k_end + 1] == jk:
+                    k_end += 1
+                sub_fi = np.array(tr_idx[k:k_end + 1], dtype=np.float64)
+                sub_px = np.array(tr_px[k:k_end + 1], dtype=np.float64)
+                sub_py = np.array(tr_py[k:k_end + 1], dtype=np.float64)
+                s_f = int(sub_fi[0])
+                e_f = int(sub_fi[-1])
+                f_lo = max(0, s_f - 12)
+                f_hi = min(nb_frames - 1, e_f + 12)
+                seg_i = np.arange(f_lo, f_hi + 1, dtype=np.float64)
+                px_seg = np.column_stack([gaussian_smooth_1d(np.interp(seg_i, sub_fi, sub_px[:, c]), sigma=4.0) for c in range(3)])
+                py_seg = np.column_stack([gaussian_smooth_1d(np.interp(seg_i, sub_fi, sub_py[:, c]), sigma=4.0) for c in range(3)])
+                runs.append({
+                    "j": int(jk), "start_f": s_f, "end_f": e_f,
+                    "f_lo": f_lo, "f_hi": f_hi, "px": px_seg, "py": py_seg,
+                })
+                k = k_end + 1
+
+            # Build per-frame donor entry lists with smooth 12-frame dual-donor crossfades
+            frame_entries = [[] for _ in range(nb_frames)]
+            for r in runs:
+                for fi_abs in range(r["f_lo"], r["f_hi"] + 1):
+                    idx_l = fi_abs - r["f_lo"]
+                    if r["start_f"] <= fi_abs <= r["end_f"] or not frame_entries[fi_abs]:
+                        px_t = (float(r["px"][idx_l, 0]), float(r["px"][idx_l, 1]), float(r["px"][idx_l, 2]))
+                        py_t = (float(r["py"][idx_l, 0]), float(r["py"][idx_l, 1]), float(r["py"][idx_l, 2]))
+                        frame_entries[fi_abs] = [(r["j"], px_t, py_t, 1.0)]
+
+            cf = 6
+            for r_i in range(len(runs) - 1):
+                ra = runs[r_i]
+                rb = runs[r_i + 1]
+                if rb["start_f"] - ra["end_f"] <= track_stride + 2:
+                    mid = (ra["end_f"] + rb["start_f"]) // 2
+                    for f in range(max(ra["f_lo"], rb["f_lo"], mid - cf), min(ra["f_hi"], rb["f_hi"], mid + cf) + 1):
+                        if w_smooth[f] < 0.03:
+                            continue
+                        t = (f - (mid - cf)) / float(2 * cf)
+                        t = max(0.0, min(1.0, t))
+                        s = t * t * (3.0 - 2.0 * t)
+                        ia = f - ra["f_lo"]
+                        ib = f - rb["f_lo"]
+                        px_a = (float(ra["px"][ia, 0]), float(ra["px"][ia, 1]), float(ra["px"][ia, 2]))
+                        py_a = (float(ra["py"][ia, 0]), float(ra["py"][ia, 1]), float(ra["py"][ia, 2]))
+                        px_b = (float(rb["px"][ib, 0]), float(rb["px"][ib, 1]), float(rb["px"][ib, 2]))
+                        py_b = (float(rb["py"][ib, 0]), float(rb["py"][ib, 1]), float(rb["py"][ib, 2]))
+                        ents = []
+                        if 1.0 - s > 0.01:
+                            ents.append((ra["j"], px_a, py_a, 1.0 - s))
+                        if s > 0.01:
+                            ents.append((rb["j"], px_b, py_b, s))
+                        if ents:
+                            frame_entries[f] = ents
+
+            frame_plan = [None] * nb_frames
+            active_frames = 0
+            for i in range(nb_frames):
+                wi = float(w_smooth[i])
+                ents = [e for e in frame_entries[i] if e[0] in donors]
+                if wi < 0.03 or not ents:
+                    continue
+                cx_i = pl["cx_all"][i]
+                cy_i = pl["cy_all"][i]
+                lat_i = pl["lats"][i]
+                shift_x_t = (out_w // 2 - int(round(cx_i))) & ~1
+                half_x = min(out_w // 2 - 2, max(560, int(math.ceil(560.0 / max(math.cos(lat_i), 0.25))))) & ~1
+                rx0_t = max(0, (out_w // 2 - half_x) & ~1)
+                rx1_t = min(out_w & ~1, (out_w // 2 + half_x) & ~1)
+                ry0_t = max(0, (int(math.floor(cy_i)) - 560) & ~1)
+                ry1_t = min(out_h & ~1, (int(math.ceil(cy_i)) + 560) & ~1)
+                if rx1_t - rx0_t < 64 or ry1_t - ry0_t < 64:
+                    continue
+                d_c_t = torch.tensor(pl["d_world"][i], device=device, dtype=torch.float32)
+                e_u_t = torch.tensor(pl["e_u_all"][i], device=device, dtype=torch.float32)
+                e_v_t = torch.tensor(pl["e_v_all"][i], device=device, dtype=torch.float32)
+                frame_plan[i] = (
+                    ents,
+                    wi,
+                    d_c_t, e_u_t, e_v_t,
+                    int(shift_x_t), int(rx0_t), int(rx1_t), int(ry0_t), int(ry1_t),
+                )
+                active_frames += 1
+
+            if active_frames > 0:
+                states.append({
+                    "id": pl["id"],
+                    "cam_idx": pl["cam_idx"],
+                    "strength": pl["strength"],
+                    "donors": donors,
+                    "frame_plan": frame_plan,
+                    "tan_max": float(TAN_MAX),
+                    "out_w": int(out_w),
+                    "out_h": int(out_h),
+                    "gpu_cache": {},
+                })
+                print(
+                    f"360 temporalis Pass 1 ({pl['id']}): {active_frames}/{nb_frames} kepkocka (sima w>0.03), "
+                    f"{len(donors)} donor (dekod={t_dec:.1f}s, ossz={time.perf_counter() - t0:.1f}s)"
+                )
 
     return states if states else None
 
@@ -1142,7 +1769,6 @@ def _get_donor_gpu(st, j, don, device, need_uv=False):
         }
         cache[j] = entry
     else:
-        # Refresh LRU order
         cache.pop(j)
         cache[j] = entry
     if need_uv and entry["uv"] is None:
@@ -1150,179 +1776,22 @@ def _get_donor_gpu(st, j, don, device, need_uv=False):
     return entry
 
 
-def _eval_360_donor(out_y, m_rem, don, st, j, device):
-    sx = don["shift_x"]
-    dx0, dx1, dy0, dy1 = don["rx0"], don["rx1"], don["ry0"], don["ry1"]
-    band_m = torch.roll(m_rem[:, :, dy0:dy1, :], sx, dims=3)[:, :, :, dx0:dx1].float()
-    ys, xs = torch.nonzero(band_m[0, 0] > 0.03, as_tuple=True)
-    if xs.numel() < 16:
-        return None
-
-    pw = dx1 - dx0
-    ph = dy1 - dy0
-    bx0 = max(0, (int(xs.min().item()) - 120) & ~1)
-    bx1 = min(pw & ~1, (int(xs.max().item()) + 120) & ~1)
-    by0 = max(0, (int(ys.min().item()) - 120) & ~1)
-    by1 = min(ph & ~1, (int(ys.max().item()) + 120) & ~1)
-    if bx1 - bx0 < 64 or by1 - by0 < 64:
-        return None
-
-    band_y_full = torch.roll(out_y[:, :, dy0:dy1, :], sx, dims=3)
-    roi_d = band_y_full[:, :, by0:by1, dx0 + bx0:dx0 + bx1].float()
-    m_roi = band_m[:, :, by0:by1, bx0:bx1]
-
-    d_gpu = _get_donor_gpu(st, j, don, device, need_uv=False)
-    strip_h = d_gpu["y"]
-    strip_m = d_gpu["m"]
-
-    # Coarse 1/8 scale ZNCC across wide walking motion
-    r8 = F.avg_pool2d(roi_d, 8, 8)
-    s8 = F.avg_pool2d(strip_h, 8, 8)
-    m8 = F.avg_pool2d(m_roi, 8, 8)
-    if r8.shape[2] < 12 or r8.shape[3] < 12 or s8.shape[2] < r8.shape[2] or s8.shape[3] < r8.shape[3]:
-        return None
-    dx8, dy8, c8 = zncc_block_match(r8, s8, bx0 // 8, by0 // 8, -18, 18, -12, 12, win=11)
-    good8 = (m8 < 0.10) & (c8 > 0.65)
-    if int(good8.sum().item()) < 6:
-        return None
-    dx0_px = float(torch.median(dx8[good8]).item()) * 8.0
-    dy0_px = float(torch.median(dy8[good8]).item()) * 8.0
-
-    # Fine 1/2 scale search around (dx0_px, dy0_px)
-    r2 = F.avg_pool2d(roi_d, 2, 2)
-    s2 = F.avg_pool2d(strip_h, 2, 2)
-    m2 = F.avg_pool2d(m_roi, 2, 2)
-    Hh, Wh = r2.shape[2], r2.shape[3]
-    Hs, Ws = s2.shape[2], s2.shape[3]
-    yy, xx = torch.meshgrid(
-        torch.arange(Hh, device=device, dtype=torch.float32),
-        torch.arange(Wh, device=device, dtype=torch.float32),
-        indexing="ij",
+def _roi_soft_window(h, w, feather_px, device):
+    wy_e = torch.minimum(
+        torch.arange(h, device=device, dtype=torch.float32),
+        torch.arange(h - 1, -1, -1, device=device, dtype=torch.float32),
     )
-    bx_f = (bx0 + dx0_px) * 0.5 + xx
-    by_f = (by0 + dy0_px) * 0.5 + yy
-
-    def bm2(t):
-        return F.avg_pool2d(F.pad(t, (7, 7, 7, 7), mode="replicate"), 15, stride=1)
-
-    rm = bm2(r2)
-    rstd = torch.sqrt((bm2(r2 * r2) - rm * rm).clamp(min=1e-6))
-    best_c = torch.full((1, 1, Hh, Wh), -2.0, device=device)
-    best_dx = torch.zeros_like(best_c)
-    best_dy = torch.zeros_like(best_c)
-    for ddy in range(-4, 5, 2):
-        for ddx in range(-4, 5, 2):
-            gx = 2.0 * ((bx_f + ddx + 0.5) / Ws) - 1.0
-            gy = 2.0 * ((by_f + ddy + 0.5) / Hs) - 1.0
-            sc = F.grid_sample(s2, torch.stack([gx, gy], dim=-1).unsqueeze(0), mode="bilinear", padding_mode="border", align_corners=False)
-            scm = bm2(sc)
-            scs = torch.sqrt((bm2(sc * sc) - scm * scm).clamp(min=1e-6))
-            corr = (bm2(r2 * sc) - rm * scm) / (rstd * scs + 1e-6)
-            bt = corr > best_c
-            best_c = torch.where(bt, corr, best_c)
-            best_dx = torch.where(bt, float(ddx), best_dx)
-            best_dy = torch.where(bt, float(ddy), best_dy)
-
-    dx_np = (dx0_px + best_dx[0, 0].cpu().numpy() * 2.0).astype(np.float64)
-    dy_np = (dy0_px + best_dy[0, 0].cpu().numpy() * 2.0).astype(np.float64)
-    c_np = best_c[0, 0].cpu().numpy().astype(np.float64)
-    m_np = m2[0, 0].cpu().numpy().astype(np.float64)
-    s_np = rstd[0, 0].cpu().numpy().astype(np.float64)
-    w = (
-        ((1.0 - np.clip(m_np, 0.0, 1.0)) ** 3)
-        * (np.clip((c_np - 0.65) / 0.25, 0.0, 1.0) ** 2)
-        * (np.clip((s_np - 3.5) / 10.0, 0.0, 1.0) ** 2)
-        * (m_np < 0.10)
+    wx_e = torch.minimum(
+        torch.arange(w, device=device, dtype=torch.float32),
+        torch.arange(w - 1, -1, -1, device=device, dtype=torch.float32),
     )
-    sel = w > 0.02
-    if int(sel.sum()) < 40:
-        return None
-
-    ys_n = (np.arange(Hh, dtype=np.float64) + 0.5) / Hh * 2.0 - 1.0
-    xs_n = (np.arange(Wh, dtype=np.float64) + 0.5) / Wh * 2.0 - 1.0
-    yng, xng = np.meshgrid(ys_n, xs_n, indexing="ij")
-    X = np.column_stack([np.ones(int(sel.sum()), dtype=np.float64), xng[sel], yng[sel]])
-    wv = w[sel]
-
-    def fit3(vals):
-        p = np.array([float(np.median(vals)), 0.0, 0.0], dtype=np.float64)
-        for _ in range(3):
-            res = np.abs(vals - X @ p)
-            hw = np.where(res <= 3.0, 1.0, 3.0 / np.maximum(res, 1e-6))
-            ww = wv * hw
-            ws = float(ww.sum())
-            if ws < 1e-6:
-                break
-            XtW = (X * ww[:, None]).T
-            A = XtW @ X
-            A[1, 1] += 0.05 * ws
-            A[2, 2] += 0.05 * ws
-            try:
-                p = np.linalg.solve(A, XtW @ vals)
-            except np.linalg.LinAlgError:
-                break
-        return p
-
-    px_cur = fit3(dx_np[sel])
-    py_cur = fit3(dy_np[sel])
-    if st["last_donor"] == j and st["px_ema"] is not None:
-        px_eff = 0.6 * st["px_ema"] + 0.4 * px_cur
-        py_eff = 0.6 * st["py_ema"] + 0.4 * py_cur
-    else:
-        px_eff, py_eff = px_cur, py_cur
-
-    Hr, Wr = by1 - by0, bx1 - bx0
-    ys_t = (torch.arange(Hr, device=device, dtype=torch.float32) + 0.5) / Hr * 2.0 - 1.0
-    xs_t = (torch.arange(Wr, device=device, dtype=torch.float32) + 0.5) / Wr * 2.0 - 1.0
-    yng_t, xng_t = torch.meshgrid(ys_t, xs_t, indexing="ij")
-    dx_m = (float(px_eff[0]) + float(px_eff[1]) * xng_t + float(px_eff[2]) * yng_t).unsqueeze(0).unsqueeze(0)
-    dy_m = (float(py_eff[0]) + float(py_eff[1]) * xng_t + float(py_eff[2]) * yng_t).unsqueeze(0).unsqueeze(0)
-
-    w_y = warp_eye_to_roi(strip_h, bx0, by0, dx_m, dy_m)
-    w_m = warp_eye_to_roi(strip_m * 255.0, bx0, by0, dx_m, dy_m) / 255.0
-    clean_don = (w_m < 0.08).float()
-    W_h = (m_roi < 0.08).float() * clean_don
-    if float(W_h.sum().item()) < 100.0:
-        return None
-
-    d_y = (gaussian_blur((roi_d - w_y) * W_h, 45.0) / (gaussian_blur(W_h, 45.0) + 1e-4)).clamp(-35.0, 35.0)
-    ring_b = W_h > 0.5
-    a_r = roi_d[ring_b]
-    b_r = (w_y + d_y)[ring_b]
-    std_a = float(a_r.std().item())
-    std_b = float(b_r.std().item())
-    if std_a < 1e-3 or std_b < 1e-3:
-        post_corr = 0.0
-    else:
-        post_corr = float(torch.corrcoef(torch.stack([a_r, b_r]))[0, 1].item())
-    post_mae = float((a_r - b_r).abs().mean().item())
-    q_corr = max(0.0, min(1.0, (post_corr - 0.76) / 0.14))
-    scale_mae = max(20.0, 0.35 * std_a)
-    q_mae = max(0.0, min(1.0, (scale_mae - post_mae) / (0.50 * scale_mae)))
-    w_cur = q_corr * q_mae
-    return {
-        "w_cur": w_cur,
-        "j": j,
-        "don": don,
-        "px_eff": px_eff,
-        "py_eff": py_eff,
-        "dx_m": dx_m,
-        "dy_m": dy_m,
-        "w_y": w_y,
-        "d_y": d_y,
-        "clean_don": clean_don,
-        "m_roi": m_roi,
-        "roi_d": roi_d,
-        "band_y_full": band_y_full,
-        "bx0": bx0, "bx1": bx1,
-        "by0": by0, "by1": by1,
-        "dx0": dx0, "dy0": dy0, "dy1": dy1,
-        "sx": sx,
-    }
+    wy_f = _smoothstep01(wy_e / float(feather_px))
+    wx_f = _smoothstep01(wx_e / float(feather_px))
+    return wy_f.view(1, 1, h, 1) * wx_f.view(1, 1, 1, w)
 
 
-def apply_360_temporal_repair(out_y, out_uv, m_rems, idx, temporal_states, repair_strength=1.0):
-    """Apply motion-gated affine temporal patch repair from clean donor frames in-place on 360 equirect tensors."""
+def apply_360_temporal_repair(out_y, out_uv, m_rems, idx, temporal_states, dirs_y, dirs_uv, repair_strength=1.0):
+    """100% CPU-GPU sync-free 3D spherical tangent-plane temporal repair with soft edges & dual-donor crossfade."""
     if not temporal_states or repair_strength <= 0.0:
         return
     device = out_y.device
@@ -1330,68 +1799,83 @@ def apply_360_temporal_repair(out_y, out_uv, m_rems, idx, temporal_states, repai
     uv_dtype = out_uv.dtype
 
     for st in temporal_states:
-        dp = st["donor_pairs"]
-        row = dp[min(idx, len(dp) - 1)]
+        fp = st["frame_plan"]
+        plan = fp[min(idx, len(fp) - 1)]
         m_rem = m_rems[st["cam_idx"]]
-        if m_rem is None:
-            st["w_ema"] *= 0.65
+        if plan is None or m_rem is None:
             continue
 
-        cands = [int(x) for x in row if int(x) >= 0 and int(x) in st["donors"]]
-        if not cands:
-            st["w_ema"] *= 0.65
-            continue
-        if len(cands) == 2 and st["last_donor"] == cands[1]:
-            cands = [cands[1], cands[0]]
-
-        best = _eval_360_donor(out_y, m_rem, st["donors"][cands[0]], st, cands[0], device)
-        if (best is None or best["w_cur"] < 0.50) and len(cands) > 1:
-            alt = _eval_360_donor(out_y, m_rem, st["donors"][cands[1]], st, cands[1], device)
-            if alt is not None and (best is None or alt["w_cur"] > best["w_cur"]):
-                best = alt
-
-        if best is None or best["w_cur"] <= 0.0:
-            st["w_ema"] *= 0.65
-            continue
-
-        st["last_donor"] = best["j"]
-        st["px_ema"] = best["px_eff"]
-        st["py_ema"] = best["py_eff"]
-        st["w_ema"] = 0.50 * st["w_ema"] + 0.50 * best["w_cur"]
-        if st["w_ema"] <= 0.02:
-            continue
-
-        don = best["don"]
-        sx = best["sx"]
-        dx0, dy0, dy1 = best["dx0"], best["dy0"], best["dy1"]
-        bx0, bx1, by0, by1 = best["bx0"], best["bx1"], best["by0"], best["by1"]
-        m_roi = best["m_roi"]
-        clean_don = best["clean_don"]
+        entries, w_smooth, d_c_t, e_u_t, e_v_t, sx, rx0, rx1, ry0, ry1 = plan
         eff_s = st["strength"] * float(repair_strength)
+        tan_max = st["tan_max"]
+        out_w, out_h = st["out_w"], st["out_h"]
 
-        alpha_y = (m_roi * eff_s).clamp(0.0, 1.0) * st["w_ema"] * clean_don
-        band_y_full = best["band_y_full"]
-        band_y_full[:, :, by0:by1, dx0 + bx0:dx0 + bx1] = (
-            best["roi_d"] * (1.0 - alpha_y) + (best["w_y"] + best["d_y"]).clamp(0.0, 255.0) * alpha_y
-        ).to(y_dtype)
-        out_y[:, :, dy0:dy1, :] = torch.roll(band_y_full, -sx, dims=3)
+        # --- Full-res Y patch (zero sync!) ---
+        band_y = torch.roll(out_y[:, :, ry0:ry1, :], sx, dims=3)
+        band_m = torch.roll(m_rem[:, :, ry0:ry1, :], sx, dims=3)
+        dirs_band_y = torch.roll(dirs_y[ry0:ry1, :, :], sx, dims=1)[:, rx0:rx1, :]
 
-        # Matching UV patch blend
-        band_uv_full = torch.roll(out_uv[:, :, dy0 // 2:dy1 // 2, :], sx // 2, dims=3)
-        strip_uv = _get_donor_gpu(st, best["j"], don, device, need_uv=True)["uv"]
-        roi_uv = band_uv_full[:, :, by0 // 2:by1 // 2, (dx0 + bx0) // 2:(dx0 + bx1) // 2].float()
+        roi_d = band_y[:, :, :, rx0:rx1].float()
+        m_roi = band_m[:, :, :, rx0:rx1].float()
+        roi_win_y = _roi_soft_window(roi_d.shape[2], roi_d.shape[3], 64.0, device)
+
+        num_y = None
+        den_y = None
+        for j, px, py, frac in entries:
+            don = st["donors"][j]
+            d_gpu = _get_donor_gpu(st, j, don, device, need_uv=True)
+            grid_y, vc_y = _tangent_warp_grid(dirs_band_y, d_c_t, e_u_t, e_v_t, px, py, tan_max, don, out_w, out_h)
+            wy_j = F.grid_sample(d_gpu["y"], grid_y, mode="bilinear", padding_mode="border", align_corners=False)
+            wm_j = F.grid_sample(d_gpu["m"], grid_y, mode="bilinear", padding_mode="border", align_corners=False)
+            c_j = _smoothstep01((0.30 - wm_j) / 0.26) * vc_y
+            wc_j = float(frac) * c_j
+            num_y = wc_j * wy_j if num_y is None else (num_y + wc_j * wy_j)
+            den_y = wc_j if den_y is None else (den_y + wc_j)
+
+        if len(entries) == 1:
+            w_y = num_y / (den_y + 1e-4)
+            clean_don = den_y.clamp(0.0, 1.0)
+        else:
+            w_y = num_y / (den_y + 1e-4)
+            clean_don = den_y.clamp(0.0, 1.0)
+
+        W_h = (m_roi < 0.08).float() * (clean_don > 0.5).float()
+        d_y = (gaussian_blur((roi_d - w_y) * W_h, 45.0) / (gaussian_blur(W_h, 45.0) + 1e-4)).clamp(-35.0, 35.0)
+        alpha_y = (m_roi * eff_s).clamp(0.0, 1.0) * w_smooth * clean_don * roi_win_y
+        band_y[:, :, :, rx0:rx1] = (roi_d * (1.0 - alpha_y) + (w_y + d_y).clamp(0.0, 255.0) * alpha_y).to(y_dtype)
+        out_y[:, :, ry0:ry1, :] = torch.roll(band_y, -sx, dims=3)
+
+        # --- Half-res UV patch (zero sync!) ---
+        ry0h, ry1h = ry0 // 2, ry1 // 2
+        rx0h, rx1h = rx0 // 2, rx1 // 2
+        sxh = sx // 2
+        band_uv = torch.roll(out_uv[:, :, ry0h:ry1h, :], sxh, dims=3)
+        dirs_band_uv = torch.roll(dirs_uv[ry0h:ry1h, :, :], sxh, dims=1)[:, rx0h:rx1h, :]
+
+        roi_uv = band_uv[:, :, :, rx0h:rx1h].float()
         m_uv = F.avg_pool2d(m_roi, 2, 2)
-        clean_uv = F.avg_pool2d(clean_don, 2, 2)
-        dx_uv = F.avg_pool2d(best["dx_m"], 2, 2) * 0.5
-        dy_uv = F.avg_pool2d(best["dy_m"], 2, 2) * 0.5
-        w_uv = warp_eye_to_roi(strip_uv, bx0 // 2, by0 // 2, dx_uv, dy_uv)
-        W_h_uv = (m_uv < 0.08).float() * clean_uv
+        roi_win_uv = _roi_soft_window(roi_uv.shape[2], roi_uv.shape[3], 32.0, device)
+
+        num_uv = None
+        den_uv = None
+        for j, px, py, frac in entries:
+            don = st["donors"][j]
+            d_gpu = _get_donor_gpu(st, j, don, device, need_uv=True)
+            grid_uv, vc_uv = _tangent_warp_grid(dirs_band_uv, d_c_t, e_u_t, e_v_t, px, py, tan_max, don, out_w, out_h)
+            wuv_j = F.grid_sample(d_gpu["uv"], grid_uv, mode="bilinear", padding_mode="border", align_corners=False)
+            wm_j_uv = F.grid_sample(d_gpu["m"], grid_uv, mode="bilinear", padding_mode="border", align_corners=False)
+            c_j_uv = _smoothstep01((0.30 - wm_j_uv) / 0.26) * vc_uv
+            wc_j_uv = float(frac) * c_j_uv
+            num_uv = wc_j_uv * wuv_j if num_uv is None else (num_uv + wc_j_uv * wuv_j)
+            den_uv = wc_j_uv if den_uv is None else (den_uv + wc_j_uv)
+
+        w_uv = num_uv / (den_uv + 1e-4)
+        clean_uv = den_uv.clamp(0.0, 1.0)
+        W_h_uv = (m_uv < 0.08).float() * (clean_uv > 0.5).float()
         d_uv = (gaussian_blur((roi_uv - w_uv) * W_h_uv, 22.0) / (gaussian_blur(W_h_uv, 22.0) + 1e-4)).clamp(-20.0, 20.0)
-        alpha_uv = (m_uv * eff_s).clamp(0.0, 1.0) * st["w_ema"] * clean_uv
-        band_uv_full[:, :, by0 // 2:by1 // 2, (dx0 + bx0) // 2:(dx0 + bx1) // 2] = (
-            roi_uv * (1.0 - alpha_uv) + (w_uv + d_uv).clamp(0.0, 255.0) * alpha_uv
-        ).to(uv_dtype)
-        out_uv[:, :, dy0 // 2:dy1 // 2, :] = torch.roll(band_uv_full, -(sx // 2), dims=3)
+        alpha_uv = (m_uv * eff_s).clamp(0.0, 1.0) * w_smooth * clean_uv * roi_win_uv
+        band_uv[:, :, :, rx0h:rx1h] = (roi_uv * (1.0 - alpha_uv) + (w_uv + d_uv).clamp(0.0, 255.0) * alpha_uv).to(uv_dtype)
+        out_uv[:, :, ry0h:ry1h, :] = torch.roll(band_uv, -sxh, dims=3)
 
 
 # ---------------------------------------------------------------------------

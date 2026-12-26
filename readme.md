@@ -49,7 +49,7 @@ python vuze_cuda_render.py HET_2755.MP4 --repair-stride 1 --repair-strength 1.0
 - **Mahony PI szenzorfúzió + zero-fázisú Gauss-simítás + horizontzárás** (`-y,x,z` tengelyleképezés, `up_w = [0, -1, 0]`, aluláteresztő szűrt gyorsulásmérő).
 - **Automatikus 180° / 360° felismerés (`scfg` atom):**
   - `scfg = 180` → **3D 180° SBS** (`<nev>_180_SBS_hevc.mp4`, `StereoMode=left-right`, 4p sztereó lencsejavítással)
-  - `scfg = 360` → **2D 360° equirectangular** (`<nev>_360_hevc.mp4`, `StereoMode=mono`, **North Lock** alapértelmezett `--northlock 1`: ZUPT dinamikus giroszkóp-bias követés + fix északi irány- és horizontzárás [`pitch=0°, roll=0°, fix kezdő yaw`], `--northlock 0` esetén követő svenk; automata 4-DOF varrat-igazítás + **lokális vízszintes varrat-igazítás (`5°` keskeny varrat)**, lágy fizikai perem-kivezetés `v_soft`, átfedési fényerő/WB illesztés, lencse-független `CAM_0`/`CAM_1` sérüléselkerülés + optikai dehaze + **forgó kameránál automatikus időbeli/temporális foltpótlás**)
+  - `scfg = 360` → **2D 360° equirectangular** (`<nev>_360_hevc.mp4`, `StereoMode=mono`, **North Lock** alapértelmezett `--northlock 1`: ZUPT dinamikus giroszkóp-bias követés + fix északi irány- és horizontzárás [`pitch=0°, roll=0°, fix kezdő yaw`], `--northlock 0` esetén követő svenk; automata 4-DOF varrat-igazítás + **lokális vízszintes varrat-igazítás (`5°` keskeny varrat)**, lágy fizikai perem-kivezetés `v_soft`, átfedési fényerő/WB illesztés, lencse-független `CAM_0`/`CAM_1` sérüléselkerülés + kiterjesztett maszk [`--mask-expand 36`] + optikai dehaze + **2-menetes 3D gömbi érintősíkos, nulla késésű temporális foltpótlás**)
 - **Automata képminőség profil:** 5 képkocka `FlatNoise` mérése + valódi `ISO` érték alapján állítja a bilaterális zajszűrőt és a zajküszöbös (coring) CAS élesítést.
 - **Automata lencsehiba-javítás:** ha a `lens_masks/` mappában létezik `<serial>_defect.json` (pl. `VXR1193200203_defect.json`), 180° módban lefuttatja a 2-menetes, 4-paraméteres sík-illesztett GPU javítást, 360° módban pedig bármely sérült lencsén (`CAM_0` vagy `CAM_1`) lágy határral átveszi az ép másik lencse pixeleit, és a nem látott szakaszon maszk-vezérelt optikai dehaze-zel csökkenti a szürke fátylat.
 - **Spatial metaadat:** VLC-kompatibilis Spatial Media v1 (`exiftool -n`: kisbetűs `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` vagy `mono`) + 360° `mono` módban bináris Spatial Media v2 (`st3d=0` + `sv3d/equi`) MP4 box injektálás (a `--tag-only` kapcsolóval utólag is futtatható renderelés nélkül).
@@ -80,6 +80,7 @@ python vuze_cuda_render.py HET_2755.MP4 --repair-stride 1 --repair-strength 1.0
 | `--repair-stride` | `2` | `Pass 1` követés lépésköze (`1` = minden frame, `2` = ~2× gyorsabb) |
 | `--no-seam-align` | ki | 360° mód: automata 4-DOF és lokális vízszintes varrat-igazítás kikapcsolása |
 | `--no-temporal-repair` | ki | 360° mód: időbeli (temporális) lencsefolt-pótlás kikapcsolása |
+| `--mask-expand` | `36.0` | 360° mód: lencsefolt-maszk kiterjesztése a külső fátyol-udvarra px-ben (`0` = ki) |
 | `--northlock` | `1` | 360° mód: iránytartás / World Lock (`1` = be [ZUPT + fix észak/horizont], `0` = ki / követő svenk) |
 | `--tag-only` | ki | Csak VLC-kompatibilis spatial metaadat beleírása (`mono` / `left-right`, renderelés nélkül) |
 

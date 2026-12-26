@@ -1,0 +1,34 @@
+=== modl (payload=6 bajt) ===
+VuzeXR
+=== slno (payload=13 bajt) ===
+VXR1193200203
+=== fwvr (payload=9 bajt) ===
+1.4.61381
+=== scfg (payload=3 bajt) ===
+180
+=== pmod (payload=3 bajt) ===
+raw
+=== rcrp (payload=15 bajt) ===
+72 86 2880 2880
+=== lcrp (payload=15 bajt) ===
+48 84 2880 2880
+=== cali (payload=4796 bajt) ===
+%YAML:1.0
+CamModel_V2_Set:
+   CAM_0:
+      VERSION: 3
+      K: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 8.1307514194580631e+02, 0., 1.5196240746082156e+03, 0.,
+             8.1307514194580631e+02, 1.5277357599310651e+03, 0., 0., 1. ]
+      R: !!opencv-matrix
+         rows: 3
+         cols: 3
+         dt: d
+         data: [ 9.9996643680639863e-01, 4.8178840163943925e-03,
+             -6.6267076530609854e-03, -4.8194628595992139e-03,
+             9.9998
+=== bmdt (payload=260458 bajt) ===
+0c 00 01 00 30 75 00 00 e9 03 00 00 92 41 0e 00 03 00 00 00 00 00 00 00 00 00 85 eb 47 42 22 00 00 00 71 07 00 00 00 00 00 00 00 d8 81 bf 00 00 40 bd 00 00 f8 3b 00 94 8e bf 00 40 1c c0 00 00 7a 3e 22 00 00 00 3f 0f 00 00 00 00 00 00 00 90 82 bf 00 00 33 bd 00 00 d0 3b 00 28 a0 bf 00 3a 1d c0 00 80 bb 3d 22 00 00 00 0c 17 00 00 00 00 00 00 00 98 82 bf 00 00 43 bd 00 00 a0 3b 00 64

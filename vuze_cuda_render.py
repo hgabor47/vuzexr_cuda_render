@@ -1,0 +1,2468 @@
+import os
+import re
+import json
+import math
+import queue
+import shutil
+import struct
+import argparse
+import threading
+import subprocess
+import numpy as np
+import yaml
+import torch
+import torch.nn.functional as F
+from vuze_lens_repair import (
+    load_defect_profile,
+    prepare_video_repair,
+    track_video_4p_pass1,
+    apply_frame_repair_4p,
+    prepare_360_temporal_donors,
+    apply_360_temporal_repair,
+    read_gray_png,
+    crop_sensor_mask_for_video,
+    gaussian_blur,
+)
+
+
+def extract_vuze_atoms(path): # cali, bmdt, crop es konfig atomok kinyerese
+    atoms = {} # eredmeny szotar
+    with open(path, "rb") as f: # binaris megnyitas
+        f.seek(0, 2) # fajl vegere ugras
+        end = f.tell() # teljes fajlmeret
+
+        def scan(start, stop): # rekurziv mp4 box bejaras
+            pos = start # aktualis pozicio
+            while pos + 8 <= stop: # minimum 8 bajtos box fejlec
+                f.seek(pos) # pozicionalas
+                size, btype = struct.unpack(">I4s", f.read(8)) # meret es tipus
+                hdr = 8 # alap fejlecmeret
+                if size == 1: # 64 bites largesize
+                    if pos + 16 > stop:
+                        break
+                    size = struct.unpack(">Q", f.read(8))[0] # valodi meret
+                    hdr = 16 # kibovitett fejlecmeret
+                elif size == 0: # fajl vegeig tarto box
+                    size = stop - pos # hatralevo hossz
+                if size < hdr: # serult box -> vegtelen ciklus elleni vedelem
+                    break
+                box_end = min(pos + size, stop) # tulolvasas elleni hatarolas
+                name = btype.decode("ascii", errors="replace") # olvashato nev
+                if name in ("moov", "udta"): # cel kontener boxok
+                    scan(pos + hdr, box_end) # belepes
+                elif name in ("cali", "bmdt", "scfg", "pmod", "rcrp", "lcrp", "slno", "modl"): # cel atomok
+                    payload_len = box_end - (pos + hdr)
+                    if payload_len > 0:
+                        f.seek(pos + hdr) # payload eleje
+                        atoms[name] = f.read(payload_len) # payload tarolasa
+                pos = box_end # kovetkezo atom
+
+        scan(0, end) # bejaras inditasa
+    return atoms # kinyert atomok visszaadasa
+
+
+def parse_opencv_yaml(raw_bytes): # OpenCV YAML (!!opencv-matrix) beolvasas
+    txt = raw_bytes.decode("utf-8", errors="ignore") # dekodolas
+    txt = re.sub(r"^%YAML:.*$", "", txt, flags=re.MULTILINE) # YAML direktiva torlese
+    txt = txt.replace("!!opencv-matrix", "") # egyedi tag eltavolitasa
+    data = yaml.safe_load(txt) # standard yaml parse
+    return data["CamModel_V2_Set"] # CAM_0 es CAM_1 szotar
+
+
+def _parse_bmdt_imu_fallback(bmdt_bytes): # heurisztikus 0x22 IMU keresés (nem TLV teszt/sérült fájlhoz)
+    pat = b"\x22\x00\x00\x00"
+    candidates = []
+    pos = 0
+    n = len(bmdt_bytes)
+    while True:
+        pos = bmdt_bytes.find(pat, pos)
+        if pos < 0 or pos + 36 > n:
+            break
+        rec_type, ts, ax, ay, az, gx, gy, gz = struct.unpack_from("<IQ6f", bmdt_bytes, pos)
+        if (
+            ts < 10**12
+            and math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)
+            and math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gz)
+        ):
+            acc_norm = math.sqrt(ax * ax + ay * ay + az * az)
+            max_g = max(abs(gx), abs(gy), abs(gz))
+            if 0.2 < acc_norm < 8.0 and max_g < 2000.0:
+                candidates.append((ts, gx, gy, gz, ax, ay, az))
+                pos += 36
+                continue
+        pos += 4
+
+    if len(candidates) < 2:
+        raise ValueError("Nem talalhato elegendo ervenyes IMU minta a bmdt atomban.")
+
+    start_idx = None
+    for i in range(len(candidates) - 1):
+        delta = candidates[i + 1][0] - candidates[i][0]
+        if 0 < delta <= 5_000_000:
+            start_idx = i
+            break
+    if start_idx is None:
+        raise ValueError("Nem talalhato elegendo ervenyes IMU minta a bmdt atomban.")
+
+    ts_list, gyro_list, acc_list = [], [], []
+    last_ts = -1
+    for ts, gx, gy, gz, ax, ay, az in candidates[start_idx:]:
+        if ts > last_ts:
+            ts_list.append(ts)
+            gyro_list.append([gx, gy, gz])
+            acc_list.append([ax, ay, az])
+            last_ts = ts
+
+    if len(ts_list) < 2:
+        raise ValueError("Nem talalhato elegendo ervenyes IMU minta a bmdt atomban.")
+
+    ts_arr = np.array(ts_list, dtype=np.float64)
+    dts = np.diff(ts_arr)
+    t = (ts_arr - ts_arr[0]) * 1e-6 if ts_arr[0] > 1_000_000 else ts_arr * 1e-6
+    gyro = np.array(gyro_list, dtype=np.float64)
+    acc = np.array(acc_list, dtype=np.float64)
+    print(
+        f"IMU kinyerve (fallback): {len(t)} minta ({t[-1] - t[0]:.2f} mp, "
+        f"median dt={np.median(dts):.1f} us, max dt={np.max(dts) * 1e-3:.2f} ms)"
+    )
+    return {
+        "t": t,
+        "gyro": gyro,
+        "acc": acc,
+        "iso_med": None,
+        "shutter_ms": None,
+        "temp_range": None,
+        "cam_frames": 0,
+        "cam_t": None,
+        "cam_shutter_ms": None,
+    }
+
+
+def parse_bmdt(bmdt_bytes): # bájtpontos TLV parser a Vuze XR bmdt atomhoz (IMU, ISO, shutter, WB, hőmérséklet)
+    ts_list, gyro_list, acc_list = [], [], []
+    isos, shutters, temps = [], [], []
+    cam_ts_list, cam_shut_ms_list = [], []
+    cam_frames = 0
+    last_ts = -1
+    last_cam_ts = -1
+    pos = 0
+    n = len(bmdt_bytes)
+
+    while pos + 4 <= n:
+        length, rtype, rch = struct.unpack_from("<HBB", bmdt_bytes, pos)
+        rec_end = pos + 2 + length
+        if length < 2 or rec_end > n:
+            break
+        if rtype == 0 and length >= 34: # 500 Hz IMU
+            ts, ax, ay, az, gx, gy, gz = struct.unpack_from("<Q6f", bmdt_bytes, pos + 4)
+            if (
+                ts < 10**12
+                and ts > last_ts
+                and math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)
+                and math.isfinite(gx) and math.isfinite(gy) and math.isfinite(gz)
+            ):
+                acc_norm = math.sqrt(ax * ax + ay * ay + az * az)
+                max_g = max(abs(gx), abs(gy), abs(gz))
+                if 0.2 < acc_norm < 8.0 and max_g < 2000.0:
+                    ts_list.append(ts)
+                    gyro_list.append([gx, gy, gz]) # deg/s
+                    acc_list.append([ax, ay, az]) # g
+                    last_ts = ts
+        elif rtype == 2 and length >= 32: # 30 Hz kepkocka metaadat (mindket lencsere)
+            ts_f, shut, fper, wr, wg, wb, iso = struct.unpack_from("<Q2f3IH", bmdt_bytes, pos + 4)
+            if math.isfinite(shut) and shut > 0.0:
+                shutters.append(shut)
+            if iso > 0:
+                isos.append(iso)
+            if rch == 0:
+                cam_frames += 1
+                if math.isfinite(shut) and shut > 0.0 and ts_f > last_cam_ts:
+                    cam_ts_list.append(ts_f * 1e-6)
+                    cam_shut_ms_list.append(shut * 1000.0)
+                    last_cam_ts = ts_f
+        elif rtype == 3 and length >= 14: # 1 Hz kamera homerseklet
+            ts_t, temp = struct.unpack_from("<Qf", bmdt_bytes, pos + 4)
+            if math.isfinite(temp):
+                temps.append(temp)
+        pos = rec_end
+
+    if len(ts_list) < 2:
+        return _parse_bmdt_imu_fallback(bmdt_bytes)
+
+    ts_arr = np.array(ts_list, dtype=np.float64)
+    dts = np.diff(ts_arr)
+    # Abszolut hardveres orajel (kozös a type=2 kepkocka idobelyegekkel)
+    t = ts_arr * 1e-6
+    gyro = np.array(gyro_list, dtype=np.float64)
+    acc = np.array(acc_list, dtype=np.float64)
+    iso_med = float(np.median(isos)) if isos else None
+    shutter_ms = float(np.median(shutters)) * 1000.0 if shutters else None
+    temp_range = (float(min(temps)), float(max(temps))) if temps else None
+
+    extras = []
+    if iso_med is not None:
+        extras.append(f"ISO~{iso_med:.0f}")
+    if shutter_ms is not None:
+        extras.append(f"shutter={shutter_ms:.1f} ms")
+    if temp_range is not None:
+        extras.append(f"temp={temp_range[0]:.1f}..{temp_range[1]:.1f} C")
+    extra_str = (" | " + ", ".join(extras)) if extras else ""
+    print(
+        f"bmdt TLV kinyerve: {len(t)} IMU ({t[-1] - t[0]:.2f} mp, "
+        f"median dt={np.median(dts):.1f} us, max dt={np.max(dts) * 1e-3:.2f} ms){extra_str}"
+    )
+    return {
+        "t": t,
+        "gyro": gyro,
+        "acc": acc,
+        "iso_med": iso_med,
+        "shutter_ms": shutter_ms,
+        "temp_range": temp_range,
+        "cam_frames": cam_frames,
+        "cam_t": np.array(cam_ts_list, dtype=np.float64) if cam_ts_list else None,
+        "cam_shutter_ms": np.array(cam_shut_ms_list, dtype=np.float64) if cam_shut_ms_list else None,
+    }
+
+
+def parse_bmdt_imu(bmdt_bytes): # kompatibilitasi wrapper (t, gyro, acc)
+    info = parse_bmdt(bmdt_bytes)
+    return info["t"], info["gyro"], info["acc"]
+
+
+def quat_mul(q1, q2): # Hamilton kvaternio szorzas [w, x, y, z]
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ])
+
+
+def quat_to_mat(q): # kvaternio -> 3x3 forgatasi matrix
+    w, x, y, z = q / np.linalg.norm(q)
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ], dtype=np.float32)
+
+
+def map_imu_axes(vec, axis_map="-y,x,z"): # IMU tengelyek lekepezese kamera koord-rendszerre (+X jobb, +Y le, +Z elore)
+    idx_map = {"x": 0, "y": 1, "z": 2}
+    parts = [p.strip().lower() for p in axis_map.split(",")]
+    if len(parts) != 3:
+        raise ValueError(f"Hibas imu-map formatum: {axis_map!r}")
+    out = np.zeros_like(vec)
+    for i, p in enumerate(parts):
+        sign = -1.0 if p.startswith("-") else 1.0
+        ax = idx_map[p.lstrip("+-")]
+        out[:, i] = sign * vec[:, ax]
+    return out
+
+
+def slerp_quats_at_times(t_imu, quats, frame_times): # SLERP / normalizalt LERP interpolacio kepkocka idobelyegekre
+    n_imu = len(t_imu)
+    n_frames = len(frame_times)
+    out = np.empty((n_frames, 4), dtype=np.float64)
+    i1_arr = np.clip(np.searchsorted(t_imu, frame_times), 1, n_imu - 1)
+    i0_arr = i1_arr - 1
+    for k in range(n_frames):
+        i0 = int(i0_arr[k])
+        i1 = int(i1_arr[k])
+        dt = max(t_imu[i1] - t_imu[i0], 1e-9)
+        alpha = (frame_times[k] - t_imu[i0]) / dt
+        if alpha <= 0.0:
+            out[k] = quats[i0]
+            continue
+        if alpha >= 1.0:
+            out[k] = quats[i1]
+            continue
+        w0, x0, y0, z0 = quats[i0]
+        w1, x1, y1, z1 = quats[i1]
+        dot = w0 * w1 + x0 * x1 + y0 * y1 + z0 * z1
+        if dot < 0.0:
+            w1, x1, y1, z1 = -w1, -x1, -y1, -z1
+            dot = -dot
+        if dot > 0.9995: # kozel azonos -> normalizalt linearis interpolacio
+            w = w0 + alpha * (w1 - w0)
+            x = x0 + alpha * (x1 - x0)
+            y = y0 + alpha * (y1 - y0)
+            z = z0 + alpha * (z1 - z0)
+        else:
+            if dot > 1.0:
+                dot = 1.0
+            theta = math.acos(dot)
+            sin_t = math.sin(theta)
+            s0 = math.sin((1.0 - alpha) * theta) / sin_t
+            s1 = math.sin(alpha * theta) / sin_t
+            w = s0 * w0 + s1 * w1
+            x = s0 * x0 + s1 * x1
+            y = s0 * y0 + s1 * y1
+            z = s0 * z0 + s1 * z1
+        inv_n = 1.0 / (math.sqrt(w * w + x * x + y * y + z * z) + 1e-12)
+        out[k, 0] = w * inv_n
+        out[k, 1] = x * inv_n
+        out[k, 2] = y * inv_n
+        out[k, 3] = z * inv_n
+    return out
+
+
+def gaussian_smooth_quats(quats, fps, smooth_sec): # zero-fazisu (oda-vissza) Gauss simitas kvaterniokon
+    q = np.copy(quats)
+    for i in range(1, len(q)): # elojel folytonossag (antipodalis ugrasok kiszurese)
+        if np.dot(q[i - 1], q[i]) < 0.0:
+            q[i] = -q[i]
+    sigma = max(smooth_sec * fps * 0.5, 0.5) # Gauss szoras kepkockaban
+    rad = max(int(round(3.0 * sigma)), 1) # ablak felszelessege
+    x = np.arange(-rad, rad + 1, dtype=np.float64)
+    kern = np.exp(-0.5 * (x / sigma) ** 2)
+    kern /= kern.sum()
+    out = np.zeros_like(q)
+    for c in range(4):
+        padded = np.pad(q[:, c], (rad, rad), mode="edge")
+        out[:, c] = np.convolve(padded, kern, mode="valid")
+    norms = np.linalg.norm(out, axis=1, keepdims=True) + 1e-12
+    return out / norms
+
+
+def level_quat_horizon(q): # roll kiszedese a vilag +Y (lefele) tengelyhez, szingularitas-vedelemmel
+    R = quat_to_mat(q).astype(np.float64) # kamera -> vilag forgatas
+    fwd = R[:, 2] # kamera elore (+Z) iranya a vilagban
+    fwd_n = fwd / (np.linalg.norm(fwd) + 1e-12)
+    down = np.array([0.0, 1.0, 0.0], dtype=np.float64) # vilag lefele (+Y)
+    right = np.cross(down, fwd_n) # vizszintes jobb tengely
+    rn = float(np.linalg.norm(right))
+    if rn < 1e-4: # majdnem pontosan fel/le nezes -> kamera sajat jobb tengelyenek vetitese
+        cam_right = R[:, 0]
+        right = cam_right - np.dot(cam_right, fwd_n) * fwd_n
+        rn2 = float(np.linalg.norm(right))
+        if rn2 < 1e-6:
+            fallback = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            right = fallback - np.dot(fallback, fwd_n) * fwd_n
+            rn2 = float(np.linalg.norm(right))
+        right /= (rn2 + 1e-12)
+    else:
+        right /= rn
+    true_down = np.cross(fwd_n, right) # meroleges lefele tengely (pitch megmarad, roll = 0)
+    true_down /= (np.linalg.norm(true_down) + 1e-12)
+    return np.column_stack([right, true_down, fwd_n]).astype(np.float32) # horizontzart matrix
+
+
+def build_north_ref_matrix(q0): # 360 North Lock: fix kezdo eszaki irany (yaw) es tokeletes vizszint (pitch=0, roll=0)
+    R0 = quat_to_mat(q0).astype(np.float64)
+    fwd0 = np.array([R0[0, 2], 0.0, R0[2, 2]], dtype=np.float64)
+    fn = float(np.linalg.norm(fwd0))
+    if fn < 1e-4: # ha pontosan fel/le nezo pozicioban indult
+        fwd0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        fwd0 /= fn
+    down = np.array([0.0, 1.0, 0.0], dtype=np.float64) # vilag lefele (+Y)
+    right0 = np.cross(down, fwd0)
+    right0 /= (np.linalg.norm(right0) + 1e-12)
+    return np.column_stack([right0, down, fwd0]).astype(np.float32)
+
+
+def estimate_zupt_gyro_bias(t_imu, g_cam, a_cam): # nyugalmi ablakos (ZUPT) dinamikus giroszkop bias kovetes
+    n = len(t_imu)
+    if n < 30:
+        return np.zeros_like(g_cam), 0.0
+    med_dt = float(np.median(np.diff(t_imu)))
+    win = max(int(round(0.4 / max(med_dt, 1e-4))), 15)
+    if n < win:
+        return np.zeros_like(g_cam), 0.0
+
+    cs_g = np.vstack([np.zeros((1, 3), dtype=np.float64), np.cumsum(g_cam, axis=0)])
+    cs_g2 = np.vstack([np.zeros((1, 3), dtype=np.float64), np.cumsum(g_cam * g_cam, axis=0)])
+    i0 = np.clip(np.arange(n) - win // 2, 0, n)
+    i1 = np.clip(i0 + win, 1, n)
+    cnt1 = (i1 - i0).astype(np.float64)
+    cnt = cnt1[:, None]
+    mean_g = (cs_g[i1] - cs_g[i0]) / cnt
+    var_g = np.maximum((cs_g2[i1] - cs_g2[i0]) / cnt - mean_g * mean_g, 0.0)
+    std_g = np.sqrt(var_g.sum(axis=1))
+
+    a_norm = np.linalg.norm(a_cam, axis=1)
+    cs_a = np.concatenate([[0.0], np.cumsum(a_norm)])
+    cs_a2 = np.concatenate([[0.0], np.cumsum(a_norm * a_norm)])
+    mean_a = (cs_a[i1] - cs_a[i0]) / cnt1
+    std_a = np.sqrt(np.maximum((cs_a2[i1] - cs_a2[i0]) / cnt1 - mean_a * mean_a, 0.0))
+
+    still = (
+        (std_g < math.radians(0.35))
+        & (np.linalg.norm(mean_g, axis=1) < math.radians(2.5))
+        & (std_a < 0.025)
+        & (np.abs(mean_a - 1.0) < 0.08)
+    )
+    if int(still.sum()) < win:
+        return np.zeros_like(g_cam), 0.0
+
+    idx_s = np.nonzero(still)[0]
+    all_idx = np.arange(n)
+    bias = np.empty_like(g_cam)
+    sigma = min(max(1.0 / max(med_dt, 1e-4), 1.0), max(n // 4, 1))
+    rad = max(int(round(3.0 * sigma)), 1)
+    kx = np.arange(-rad, rad + 1, dtype=np.float64)
+    kern = np.exp(-0.5 * (kx / sigma) ** 2)
+    kern /= kern.sum()
+    for c in range(3):
+        interp_c = np.interp(all_idx, idx_s, mean_g[idx_s, c])
+        padded = np.pad(interp_c, (rad, rad), mode="edge")
+        bias[:, c] = np.convolve(padded, kern, mode="valid")
+    return bias, float(still.mean())
+
+
+def build_frame_shutter_ms(bmdt_info, n_frames, fps): # kepkockankenti simitott zarido (ms) a bmdt atombol
+    cam_t = bmdt_info.get("cam_t")
+    cam_sh = bmdt_info.get("cam_shutter_ms")
+    if cam_t is not None and cam_sh is not None and len(cam_t) >= 2:
+        t_f = np.arange(n_frames, dtype=np.float64) / fps
+        sh = np.interp(t_f, cam_t, cam_sh)
+        if n_frames >= 7:
+            sigma = 3.0
+            rad = int(round(3.0 * sigma))
+            kx = np.arange(-rad, rad + 1, dtype=np.float64)
+            kern = np.exp(-0.5 * (kx / sigma) ** 2)
+            kern /= kern.sum()
+            sh = np.convolve(np.pad(sh, (rad, rad), mode="edge"), kern, mode="valid")
+        return sh
+    fallback = float(bmdt_info["shutter_ms"]) if bmdt_info.get("shutter_ms") is not None else 15.0
+    return np.full(n_frames, fallback, dtype=np.float64)
+
+
+def resolve_auto_mahony_gains(t_imu, gyro, acc, imu_map, kp_arg, ki_arg): # mozgas-adaptiv Mahony PI erositesek
+    if kp_arg is not None and ki_arg is not None:
+        return float(kp_arg), float(ki_arg)
+    g_cam = map_imu_axes(np.deg2rad(gyro), imu_map)
+    g_norm = np.linalg.norm(g_cam, axis=1)
+    a_dev = np.abs(np.linalg.norm(acc, axis=1) - 1.0)
+    move_frac = float(((g_norm > math.radians(8.0)) | (a_dev > 0.04)).mean())
+    if move_frac > 0.25:
+        auto_kp, auto_ki, scene = 0.05, 0.01, "mozgo/setalos"
+    else:
+        auto_kp, auto_ki, scene = 0.15, 0.02, "nyugodt/allo"
+    kp_eff = auto_kp if kp_arg is None else float(kp_arg)
+    ki_eff = auto_ki if ki_arg is None else float(ki_arg)
+    print(
+        f"Auto Mahony ({scene}, mozgas={100.0 * move_frac:.1f}%): "
+        f"kp={kp_eff:.2f}{' (kezi)' if kp_arg is not None else ' (auto)'}, "
+        f"ki={ki_eff:.2f}{' (kezi)' if ki_arg is not None else ' (auto)'}"
+    )
+    return kp_eff, ki_eff
+
+
+def _safe_corr(a, b):
+    sa = float(np.std(a))
+    sb = float(np.std(b))
+    if sa < 1e-8 or sb < 1e-8:
+        return 0.0
+    c = float(np.corrcoef(a, b)[0, 1])
+    return c if math.isfinite(c) else 0.0
+
+
+def resolve_auto_sync_ms(mp4_path, stream_idx, bmdt_info, n_frames, fps, imu_map, gyro_scale, sync_ms_arg): # dinamikus bmdt zarido alapu sync + optikai T_base
+    if sync_ms_arg is not None:
+        val = float(sync_ms_arg)
+        print(f"Szinkron (kezi): sync_ms={val:+.1f} ms")
+        return np.full(n_frames, val, dtype=np.float64)
+
+    shut_ms = build_frame_shutter_ms(bmdt_info, n_frames, fps)
+    t_imu, gyro = bmdt_info["t"], bmdt_info["gyro"]
+    t_base = 27.5
+    mode_label = "fizikai"
+
+    if n_frames >= 60:
+        g_cam = map_imu_axes(np.deg2rad(gyro), imu_map) * gyro_scale
+        g_xy = np.hypot(g_cam[:, 0], g_cam[:, 1])
+        # Legmozgalmasabb 8 masodperces ablak keresese (1 mp margo nelkul)
+        win_sec = min(8.0, max(3.0, (n_frames / fps) - 2.0))
+        n_win = min(int(round(win_sec * fps)), max(n_frames - 2, 1))
+        margin = min(int(round(fps)), max((n_frames - n_win) // 4, 0))
+        max_f0 = max(margin, n_frames - n_win - margin)
+        t_frame_mid = (np.arange(n_frames, dtype=np.float64) + 0.5) / fps
+        g_xy_f = np.interp(t_frame_mid, t_imu, g_xy)
+        cs = np.concatenate([[0.0], np.cumsum(g_xy_f)])
+        if max_f0 >= margin and n_win >= 30:
+            win_means = (cs[margin + n_win:max_f0 + n_win + 1] - cs[margin:max_f0 + 1]) / n_win
+            if len(win_means) > 0:
+                best_i = int(np.argmax(win_means))
+                f0 = margin + best_i
+                best_w = float(win_means[best_i])
+                if best_w > math.radians(5.0):
+                    f1 = f0 + n_win - 1
+                    try:
+                        cmd = [
+                            "ffmpeg", "-v", "error", "-i", mp4_path,
+                            "-map", f"0:v:{stream_idx}",
+                            "-vf", f"select=between(n\\,{f0}\\,{f1}),setpts=N/FRAME_RATE/TB,scale=360:360",
+                            "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+                        ]
+                        raw = subprocess.check_output(cmd)
+                        n_dec = len(raw) // (360 * 360)
+                        if n_dec >= 30:
+                            frames = np.frombuffer(raw[:n_dec * 360 * 360], dtype=np.uint8).reshape(n_dec, 360, 360).astype(np.float32)
+                            c = frames[:, 90:270, 90:270]
+                            c = c - c.mean(axis=(1, 2), keepdims=True)
+                            hw = np.hanning(180)[:, None] * np.hanning(180)[None, :]
+                            F_arr = np.fft.rfft2(c * hw)
+                            dx_v = np.empty(n_dec - 1, dtype=np.float64)
+                            dy_v = np.empty(n_dec - 1, dtype=np.float64)
+                            for k in range(n_dec - 1):
+                                R = F_arr[k + 1] * np.conj(F_arr[k])
+                                R /= (np.abs(R) + 1e-6)
+                                cc = np.fft.fftshift(np.fft.irfft2(R, s=(180, 180)))
+                                py, px = np.unravel_index(np.argmax(cc), cc.shape)
+                                if 1 <= px < 179 and 1 <= py < 179:
+                                    sx = 0.5 * (cc[py, px - 1] - cc[py, px + 1]) / (cc[py, px - 1] - 2.0 * cc[py, px] + cc[py, px + 1] + 1e-9)
+                                    sy = 0.5 * (cc[py - 1, px] - cc[py + 1, px]) / (cc[py - 1, px] - 2.0 * cc[py, px] + cc[py + 1, px] + 1e-9)
+                                else:
+                                    sx = sy = 0.0
+                                dx_v[k] = (px - 90) + sx
+                                dy_v[k] = (py - 90) + sy
+
+                            t_mid = (np.arange(f0, f0 + n_dec - 1, dtype=np.float64) + 0.5) / fps
+                            shut_mid = 0.5 * (shut_ms[f0:f0 + n_dec - 1] + shut_ms[f0 + 1:f0 + n_dec])
+                            best_tb, best_sc = t_base, -1.0
+                            for tb in np.arange(10.0, 45.5, 0.5):
+                                t_q = t_mid + (tb - 0.5 * shut_mid) * 1e-3
+                                gy_i = np.interp(t_q, t_imu, g_cam[:, 1])
+                                gx_i = np.interp(t_q, t_imu, g_cam[:, 0])
+                                sc = 0.5 * (abs(_safe_corr(dx_v, gy_i)) + abs(_safe_corr(dy_v, gx_i)))
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    best_tb = float(tb)
+                            if best_sc > 0.80:
+                                t_base = float(np.clip(best_tb, 12.0, 42.0))
+                                mode_label = f"optikai, corr={best_sc:.3f}"
+                    except (subprocess.CalledProcessError, OSError, ValueError):
+                        pass
+
+    sync_arr = t_base - 0.5 * shut_ms
+    print(
+        f"Auto szinkron (T_base={t_base:.1f} ms [{mode_label}]): "
+        f"sync_ms=[{sync_arr.min():+.1f}..{sync_arr.max():+.1f}] ms "
+        f"(shutter=[{shut_ms.min():.1f}..{shut_ms.max():.1f}] ms)"
+    )
+    return sync_arr
+
+
+def compute_stab_matrices(
+    t_imu,
+    gyro,
+    acc,
+    n_frames,
+    fps,
+    mode,
+    smooth_sec=0.8,
+    imu_map="-y,x,z",
+    sync_ms=12.0,
+    gyro_scale=1.0,
+    kp=0.15,
+    ki=0.02,
+    rs_ms=0.0,
+    northlock=False,
+): # Mahony PI fuzio + SLERP + zero-fazisu Gauss + 360 North Lock + opcionalis rolling shutter LUT
+    if mode not in ("none", "shake", "horizon", "both"):
+        raise ValueError(f"Ismeretlen stabilizacio mod: {mode!r}")
+    if mode == "none" and rs_ms == 0.0:
+        return [np.eye(3, dtype=np.float32) for _ in range(n_frames)], None
+
+    # A bmdt giro deg/s-ban van -> rad/s konverzio + finomhangolo szorzo
+    g_cam = map_imu_axes(np.deg2rad(gyro), imu_map) * gyro_scale
+    a_cam = map_imu_axes(acc, imu_map) # gyorsulas kamera tengelyeken (g)
+
+    if northlock and mode != "none":
+        g_bias, still_frac = estimate_zupt_gyro_bias(t_imu, g_cam, a_cam)
+        if still_frac > 0.0:
+            g_cam = g_cam - g_bias
+            by_deg = np.rad2deg(g_bias[:, 1])
+            print(
+                f"ZUPT giro bias: {100.0 * still_frac:.1f}% nyugalmi, "
+                f"by=[{by_deg.min():+.3f}..{by_deg.max():+.3f}] deg/s"
+            )
+
+    # Kezdo gravitacio igazitas: a MEMS gyorsulasmero a sajatgyorsulast (felfele = -Y) meri nyugalmi allapotban
+    a0 = a_cam[:min(50, len(a_cam))].mean(axis=0)
+    a0 /= (np.linalg.norm(a0) + 1e-12)
+    up_w = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    v = np.cross(a0, up_w)
+    c = float(np.clip(np.dot(a0, up_w), -1.0, 1.0))
+    if c > 0.999999:
+        qw, qx, qy, qz = 1.0, 0.0, 0.0, 0.0
+    elif c < -0.999999:
+        qw, qx, qy, qz = 0.0, 0.0, 0.0, 1.0
+    else:
+        qw, qx, qy, qz = 1.0 + c, float(v[0]), float(v[1]), float(v[2])
+        inv_n = 1.0 / math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+        qw *= inv_n
+        qx *= inv_n
+        qy *= inv_n
+        qz *= inv_n
+
+    n_imu = len(t_imu)
+    quats = np.empty((n_imu, 4), dtype=np.float64)
+    quats[0] = (qw, qx, qy, qz)
+
+    # Gyorsulasmero enyhe zero-fazisu Gauss alulatereszto szurese (~0.05 s) a nagyfrekvencias vibraciok ellen
+    med_dt = float(np.median(np.diff(t_imu))) if n_imu > 1 else 0.002
+    a_sigma = max(0.05 / max(med_dt, 1e-4), 1.0)
+    a_rad = max(int(round(3.0 * a_sigma)), 1)
+    ak_x = np.arange(-a_rad, a_rad + 1, dtype=np.float64)
+    ak = np.exp(-0.5 * (ak_x / a_sigma) ** 2)
+    ak /= ak.sum()
+    a_filt = np.empty_like(a_cam)
+    for c_idx in range(3):
+        a_pad = np.pad(a_cam[:, c_idx], (a_rad, a_rad), mode="edge")
+        a_filt[:, c_idx] = np.convolve(a_pad, ak, mode="valid")
+
+    # Skalar Python loop a gyors 500 Hz-es Mahony PI szenzorfuziohoz
+    t_list = t_imu.tolist()
+    gx_list = g_cam[:, 0].tolist()
+    gy_list = g_cam[:, 1].tolist()
+    gz_list = g_cam[:, 2].tolist()
+    ax_list = a_cam[:, 0].tolist()
+    ay_list = a_cam[:, 1].tolist()
+    az_list = a_cam[:, 2].tolist()
+    afx_list = a_filt[:, 0].tolist()
+    afy_list = a_filt[:, 1].tolist()
+    afz_list = a_filt[:, 2].tolist()
+
+    use_feedback = (kp != 0.0) or (ki != 0.0)
+    bi_x = 0.0 # ki * integral(err_x dt) anti-windup klampelve
+    bi_y = 0.0
+    bi_z = 0.0
+    bi_lim = 0.1 # max bias kompenzacio (rad/s ~ 5.7 deg/s)
+
+    for i in range(1, n_imu):
+        dt = t_list[i] - t_list[i - 1]
+        if dt < 0.0:
+            dt = 0.0
+        elif dt > 0.05:
+            dt = 0.05
+
+        wx = gx_list[i]
+        wy = gy_list[i]
+        wz = gz_list[i]
+
+        if use_feedback:
+            ax = ax_list[i]
+            ay = ay_list[i]
+            az = az_list[i]
+            anorm_raw = math.sqrt(ax * ax + ay * ay + az * az)
+            if 0.85 < anorm_raw < 1.15: # nyers normaval szurjuk ki a lokest/gyorsulast
+                afx = afx_list[i]
+                afy = afy_list[i]
+                afz = afz_list[i]
+                afnorm = math.sqrt(afx * afx + afy * afy + afz * afz)
+                if afnorm > 1e-6:
+                    inv_a = 1.0 / afnorm
+                    aux = afx * inv_a
+                    auy = afy * inv_a
+                    auz = afz * inv_a
+                    # up_est = R_cur.T @ [0, -1, 0] = -R_cur 1. sora
+                    gex = -2.0 * (qx * qy + qw * qz)
+                    gey = 2.0 * (qx * qx + qz * qz) - 1.0
+                    gez = -2.0 * (qy * qz - qw * qx)
+                    # err = a_u x up_est
+                    ex = auy * gez - auz * gey
+                    ey = auz * gex - aux * gez
+                    ez = aux * gey - auy * gex
+                    if ki != 0.0:
+                        bi_x += ki * ex * dt
+                        bi_y += ki * ey * dt
+                        bi_z += ki * ez * dt
+                        if bi_x > bi_lim:
+                            bi_x = bi_lim
+                        elif bi_x < -bi_lim:
+                            bi_x = -bi_lim
+                        if bi_y > bi_lim:
+                            bi_y = bi_lim
+                        elif bi_y < -bi_lim:
+                            bi_y = -bi_lim
+                        if bi_z > bi_lim:
+                            bi_z = bi_lim
+                        elif bi_z < -bi_lim:
+                            bi_z = -bi_lim
+                    wx += kp * ex + bi_x
+                    wy += kp * ey + bi_y
+                    wz += kp * ez + bi_z
+
+        wnorm = math.sqrt(wx * wx + wy * wy + wz * wz)
+        ang = wnorm * dt
+        if ang > 1e-9:
+            inv_w = 1.0 / wnorm
+            half = ang * 0.5
+            s = math.sin(half)
+            dw = math.cos(half)
+            dx = wx * inv_w * s
+            dy = wy * inv_w * s
+            dz = wz * inv_w * s
+            nw = qw * dw - qx * dx - qy * dy - qz * dz
+            nx = qw * dx + qx * dw + qy * dz - qz * dy
+            ny = qw * dy - qx * dz + qy * dw + qz * dx
+            nz = qw * dz + qx * dy - qy * dx + qz * dw
+            inv_n = 1.0 / math.sqrt(nw * nw + nx * nx + ny * ny + nz * nz)
+            qw = nw * inv_n
+            qx = nx * inv_n
+            qy = ny * inv_n
+            qz = nz * inv_n
+
+        quats[i, 0] = qw
+        quats[i, 1] = qx
+        quats[i, 2] = qy
+        quats[i, 3] = qz
+
+    sync_arr = np.asarray(sync_ms, dtype=np.float64)
+    if sync_arr.ndim == 0:
+        sync_arr = np.full(n_frames, float(sync_arr), dtype=np.float64)
+    frame_times = np.arange(n_frames, dtype=np.float64) / fps + (sync_arr * 1e-3)
+    q_raw = slerp_quats_at_times(t_imu, quats, frame_times)
+
+    if mode == "none":
+        mats = [np.eye(3, dtype=np.float32) for _ in range(n_frames)]
+    elif northlock:
+        R_north = build_north_ref_matrix(q_raw[0])
+        mats = [(quat_to_mat(q_raw[i]).T @ R_north).astype(np.float32) for i in range(n_frames)]
+        angs = [math.degrees(math.acos(max(-1.0, min(1.0, (float(np.trace(m)) - 1.0) * 0.5)))) for m in mats]
+        print(
+            f"Stab korrekcio (360 North Lock, kp={kp}, ki={ki}, gyro_scale={gyro_scale}): "
+            f"atlag={np.mean(angs):.2f} fok, max={np.max(angs):.2f} fok"
+        )
+    else:
+        q_smooth = gaussian_smooth_quats(q_raw, fps, smooth_sec)
+        mats = []
+        for i in range(n_frames):
+            R_raw = quat_to_mat(q_raw[i])
+            if mode == "shake":
+                R_tgt = quat_to_mat(q_smooth[i])
+            elif mode == "horizon":
+                R_tgt = level_quat_horizon(q_raw[i])
+            else: # both: horizontzaras + simitott svenk
+                R_tgt = level_quat_horizon(q_smooth[i])
+            mats.append((R_raw.T @ R_tgt).astype(np.float32))
+
+        angs = [math.degrees(math.acos(max(-1.0, min(1.0, (float(np.trace(m)) - 1.0) * 0.5)))) for m in mats]
+        print(
+            f"Stab korrekcio (kp={kp}, ki={ki}, gyro_scale={gyro_scale}): "
+            f"atlag={np.mean(angs):.2f} fok, max={np.max(angs):.2f} fok"
+        )
+
+    rs_rotvecs = None
+    if rs_ms != 0.0:
+        n_rs = 33
+        offsets = np.linspace(-0.5, 0.5, n_rs, dtype=np.float64) * (rs_ms * 1e-3)
+        rs_times = (frame_times[:, None] + offsets[None, :]).reshape(-1)
+        q_rs = slerp_quats_at_times(t_imu, quats, rs_times).reshape(n_frames, n_rs, 4)
+        # Relativ forgatas a kepkocka kozeppontjahoz kepest: q_rel = conj(q_raw) * q_rs
+        w0 = q_raw[:, None, 0]
+        x0 = q_raw[:, None, 1]
+        y0 = q_raw[:, None, 2]
+        z0 = q_raw[:, None, 3]
+        w1 = q_rs[:, :, 0]
+        x1 = q_rs[:, :, 1]
+        y1 = q_rs[:, :, 2]
+        z1 = q_rs[:, :, 3]
+        rw = w0 * w1 + x0 * x1 + y0 * y1 + z0 * z1
+        rx = w0 * x1 - x0 * w1 - y0 * z1 + z0 * y1
+        ry = w0 * y1 + x0 * z1 - y0 * w1 - z0 * x1
+        rz = w0 * z1 - x0 * y1 + y0 * x1 - z0 * w1
+        neg = rw < 0.0
+        rw = np.where(neg, -rw, rw)
+        rx = np.where(neg, -rx, rx)
+        ry = np.where(neg, -ry, ry)
+        rz = np.where(neg, -rz, rz)
+        v = np.stack([rx, ry, rz], axis=-1)
+        v_norm = np.linalg.norm(v, axis=-1, keepdims=True)
+        ang = 2.0 * np.arctan2(v_norm, rw[..., None])
+        rs_rotvecs = np.where(
+            v_norm > 1e-9,
+            v * (ang / np.maximum(v_norm, 1e-12)),
+            2.0 * v,
+        ).astype(np.float32)
+        rs_max_deg = float(np.rad2deg(np.max(np.linalg.norm(rs_rotvecs, axis=-1))))
+        print(f"Rolling shutter LUT kesz: {rs_ms:.2f} ms ({n_rs} pont/kepkocka, max elteres={rs_max_deg:.3f} fok)")
+
+    return mats, rs_rotvecs
+
+
+def resolve_eye_mapping(cam_set, lcrp, rcrp, swap_eyes=False): # bal/jobb szem es crop parositas a kalibraciobol
+    c0x = float(cam_set["CAM_0"]["CamCenter"]["data"][0])
+    c1x = float(cam_set["CAM_1"]["CamCenter"]["data"][0])
+    if c0x > c1x:
+        # CAM_0 (+X) a jobb kamera (0:v:0 + rcrp), CAM_1 (-X) a bal kamera (0:v:1 + lcrp)
+        left_eye = {"stream_idx": 1, "cam_key": "CAM_1", "crop": lcrp}
+        right_eye = {"stream_idx": 0, "cam_key": "CAM_0", "crop": rcrp}
+    else:
+        left_eye = {"stream_idx": 0, "cam_key": "CAM_0", "crop": lcrp}
+        right_eye = {"stream_idx": 1, "cam_key": "CAM_1", "crop": rcrp}
+    if swap_eyes:
+        left_eye, right_eye = right_eye, left_eye
+
+    for label, eye in (("BAL", left_eye), ("JOBB", right_eye)):
+        ic = cam_set[eye["cam_key"]]["ImageCircleCenter"]
+        crp = eye["crop"]
+        cx_c, cy_c = float(ic[0]) - crp[0], float(ic[1]) - crp[1]
+        print(
+            f"Szem {label:4s}: stream 0:v:{eye['stream_idx']} | {eye['cam_key']} | "
+            f"crop=({crp[0]}, {crp[1]}) | kepkor kozeppont=({cx_c:.2f}, {cy_c:.2f})"
+        )
+    return left_eye, right_eye
+
+
+def resolve_cam_mapping_360(cam_set, lcrp, rcrp): # 360 mod: CAM_0 elso (0:v:0 + rcrp), CAM_1 hatso (0:v:1 + lcrp)
+    def pick_crop(cam_key):
+        ic = cam_set[cam_key]["ImageCircleCenter"]
+        d_l = (float(ic[0]) - lcrp[0] - 1440.0) ** 2 + (float(ic[1]) - lcrp[1] - 1440.0) ** 2
+        d_r = (float(ic[0]) - rcrp[0] - 1440.0) ** 2 + (float(ic[1]) - rcrp[1] - 1440.0) ** 2
+        return lcrp if d_l < d_r else rcrp
+
+    cam0 = {"stream_idx": 0, "cam_key": "CAM_0", "crop": pick_crop("CAM_0")}
+    cam1 = {"stream_idx": 1, "cam_key": "CAM_1", "crop": pick_crop("CAM_1")}
+    for label, cam in (("360 ELSO ", cam0), ("360 HATSO", cam1)):
+        ic = cam_set[cam["cam_key"]]["ImageCircleCenter"]
+        crp = cam["crop"]
+        print(
+            f"{label}: stream 0:v:{cam['stream_idx']} | {cam['cam_key']} | "
+            f"crop=({crp[0]}, {crp[1]}) | kepkor kozeppont=({float(ic[0])-crp[0]:.2f}, {float(ic[1])-crp[1]:.2f})"
+        )
+    return cam0, cam1
+
+
+def build_base_dirs_180(out_w, out_h, device): # 180 fokos equirectangular sugarak egy szemhez
+    u = (torch.arange(out_w, device=device, dtype=torch.float32) + 0.5) / out_w
+    v = (torch.arange(out_h, device=device, dtype=torch.float32) + 0.5) / out_h
+    vv, uu = torch.meshgrid(v, u, indexing="ij")
+    lon = (uu - 0.5) * math.pi # -90..+90 fok radianban
+    lat = (0.5 - vv) * math.pi # +90..-90 fok radianban
+    x = torch.cos(lat) * torch.sin(lon) # 3D sugar X
+    y = -torch.sin(lat) # 3D sugar Y (lefele +)
+    z = torch.cos(lat) * torch.cos(lon) # 3D sugar Z (elore +)
+    return torch.stack([x, y, z], dim=-1) # [H, W, 3]
+
+
+def build_base_dirs_360(out_w, out_h, device): # 360 fokos equirectangular sugarak (0=CAM_0 elore, +-180=CAM_1 hatra)
+    u = (torch.arange(out_w, device=device, dtype=torch.float32) + 0.5) / out_w
+    v = (torch.arange(out_h, device=device, dtype=torch.float32) + 0.5) / out_h
+    vv, uu = torch.meshgrid(v, u, indexing="ij")
+    lon = (uu - 0.5) * (2.0 * math.pi) # -180..+180 fok radianban
+    lat = (0.5 - vv) * math.pi # +90..-90 fok radianban
+    x = torch.cos(lat) * torch.sin(lon)
+    y = -torch.sin(lat)
+    z = torch.cos(lat) * torch.cos(lon)
+    return torch.stack([x, y, z], dim=-1) # [H, W, 3]
+
+
+def prepare_batched_cam_params(cam_cfgs, crops, device): # kamera parameterek egyszeri feltoltese GPU-ra
+    R_cams = np.stack([
+        np.array(cfg["R"]["data"], dtype=np.float32).reshape(3, 3) for cfg in cam_cfgs
+    ], axis=0) # [2, 3, 3]
+    fx = [float(np.array(cfg["K"]["data"], dtype=np.float64).reshape(3, 3)[0, 0]) for cfg in cam_cfgs]
+    fy = [float(np.array(cfg["K"]["data"], dtype=np.float64).reshape(3, 3)[1, 1]) for cfg in cam_cfgs]
+    cx = [float(np.array(cfg["K"]["data"], dtype=np.float64).reshape(3, 3)[0, 2]) - crp[0] for cfg, crp in zip(cam_cfgs, crops)]
+    cy = [float(np.array(cfg["K"]["data"], dtype=np.float64).reshape(3, 3)[1, 2]) - crp[1] for cfg, crp in zip(cam_cfgs, crops)]
+
+    def vec(vals):
+        return torch.tensor(vals, dtype=torch.float32, device=device).view(2, 1, 1)
+
+    c0 = np.array(cam_cfgs[0].get("CamCenter", {}).get("data", [0.0, 0.0, 0.0]), dtype=np.float32)
+    c1 = np.array(cam_cfgs[1].get("CamCenter", {}).get("data", [0.0, 0.0, 0.0]), dtype=np.float32)
+    cam_centers_rel = np.stack([np.zeros(3, dtype=np.float32), c1 - c0], axis=0) # [2, 3] mm
+
+    return {
+        "R_cams": torch.tensor(R_cams, dtype=torch.float32, device=device),
+        "cam_centers_rel": torch.tensor(cam_centers_rel, dtype=torch.float32, device=device),
+        "fx": vec(fx),
+        "fy": vec(fy),
+        "cx": vec(cx),
+        "cy": vec(cy),
+        "k0": vec([float(cfg["DistortionCoeffs_0"]) for cfg in cam_cfgs]),
+        "k1": vec([float(cfg["DistortionCoeffs_1"]) for cfg in cam_cfgs]),
+        "k2": vec([float(cfg["DistortionCoeffs_2"]) for cfg in cam_cfgs]),
+        "k3": vec([float(cfg["DistortionCoeffs_3"]) for cfg in cam_cfgs]),
+        "k4": vec([float(cfg["DistortionCoeffs_4"]) for cfg in cam_cfgs]),
+        "max_theta": vec([math.radians(float(cfg.get("Fov_deg", 108.0))) for cfg in cam_cfgs]),
+        "max_r": vec([float(cfg.get("ImageCircleRadius", 1480.0)) for cfg in cam_cfgs]),
+        "oob_val": torch.tensor(-2.0, dtype=torch.float32, device=device),
+    }
+
+
+def bilateral_denoise(img, valid_mask, strength, is_chroma=False): # GPU 3x3 elvedo bilateralis zajszuro (in-place, FP16-biztos)
+    sigma_r = (4.0 + 10.0 * float(strength)) if is_chroma else (6.0 + 16.0 * float(strength))
+    inv_2s2 = -0.5 / (sigma_r * sigma_r)
+    pad_img = F.pad(img, (1, 1, 1, 1), mode="replicate")
+    pad_val = F.pad(valid_mask, (1, 1, 1, 1), value=False)
+    h, w = img.shape[2], img.shape[3]
+    num = torch.zeros_like(img)
+    den = torch.zeros((img.shape[0], 1, h, w), dtype=img.dtype, device=img.device)
+    for dy in (-1, 0, 1):
+        y0 = dy + 1
+        for dx in (-1, 0, 1):
+            x0 = dx + 1
+            nb = pad_img[:, :, y0:y0 + h, x0:x0 + w]
+            if dy == 0 and dx == 0:
+                wt = pad_val[:, :, y0:y0 + h, x0:x0 + w].to(img.dtype)
+            else:
+                w_sp = 0.6 if (dy == 0 or dx == 0) else 0.35
+                diff = nb - img
+                dist2 = (diff * diff).mean(dim=1, keepdim=True) if img.shape[1] > 1 else (diff * diff)
+                wt = dist2.mul_(inv_2s2).exp_().mul_(w_sp).mul_(pad_val[:, :, y0:y0 + h, x0:x0 + w])
+            num.addcmul_(wt, nb)
+            den.add_(wt)
+    filtered = num.div_(den.add_(1e-4))
+    mix = min(1.0, float(strength) * 2.5)
+    return torch.where(valid_mask, img + mix * (filtered - img), img)
+
+
+def cas_sharpen_luma(y, valid_mask, strength): # AMD CAS kontraszt-adaptiv elesites GPU-n zajkuszobbel (FP16-biztos)
+    x = (y / 255.0).clamp(0.0, 1.0)
+    x_pad = F.pad(x, (1, 1, 1, 1), mode="replicate")
+    e = x
+    b = x_pad[:, :, :-2, 1:-1]
+    h = x_pad[:, :, 2:, 1:-1]
+    d = x_pad[:, :, 1:-1, :-2]
+    f = x_pad[:, :, 1:-1, 2:]
+    mn = torch.minimum(torch.minimum(torch.minimum(b, d), torch.minimum(f, h)), e)
+    mx = torch.maximum(torch.maximum(torch.maximum(b, d), torch.maximum(f, h)), e)
+    amp = torch.sqrt((torch.minimum(mn, 1.0 - mx) / (mx + 1e-4)).clamp(0.0, 1.0))
+    peak = -1.0 / (8.0 - 3.0 * float(strength))
+    # Zajkuszob (coring): sik falon es sotet fan (kontraszt <= 5/255) 0 elesites, eleken (15/255+) teljes
+    span = mx - mn
+    gate = ((span - 0.02) / 0.04).clamp(0.0, 1.0)
+    gate = gate * gate * (3.0 - 2.0 * gate)
+    w = amp * peak * gate
+    sharp = ((e + w * (b + d + f + h)) / (1.0 + 4.0 * w)).clamp(0.0, 1.0) * 255.0
+    v_pad = F.pad(valid_mask, (1, 1, 1, 1), value=False)
+    safe = (
+        valid_mask
+        & v_pad[:, :, :-2, 1:-1]
+        & v_pad[:, :, 2:, 1:-1]
+        & v_pad[:, :, 1:-1, :-2]
+        & v_pad[:, :, 1:-1, 2:]
+    )
+    return torch.where(safe, sharp, y)
+
+
+def rodrigues_rotate(d, rotvec): # vektorizalt Rodrigues 3D forgatas GPU-n
+    ang = torch.sqrt((rotvec * rotvec).sum(dim=-1, keepdim=True) + 1e-16)
+    axis = rotvec / ang
+    cos_a = torch.cos(ang)
+    sin_a = torch.sin(ang)
+    k_cross_d = torch.cross(axis, d, dim=-1)
+    k_dot_d = (axis * d).sum(dim=-1, keepdim=True)
+    return d * cos_a + k_cross_d * sin_a + axis * k_dot_d * (1.0 - cos_a)
+
+
+def _rays_to_fisheye_uv(d_lens, cam_params): # lencse-ter sugar -> (u, v, theta, r_px)
+    x, y, z = d_lens[..., 0], d_lens[..., 1], d_lens[..., 2]
+    r_xy = torch.sqrt(x * x + y * y + 1e-12)
+    theta = torch.atan2(r_xy, z)
+    r_d = theta * (
+        cam_params["k0"]
+        + theta * (
+            cam_params["k1"]
+            + theta * (
+                cam_params["k2"]
+                + theta * (cam_params["k3"] + theta * cam_params["k4"])
+            )
+        )
+    )
+    scale = r_d / r_xy
+    dx_px = cam_params["fx"] * x * scale
+    dy_px = cam_params["fy"] * y * scale
+    u = dx_px + cam_params["cx"]
+    v = dy_px + cam_params["cy"]
+    r_px = torch.sqrt(dx_px * dx_px + dy_px * dy_px)
+    return u, v, theta, r_px
+
+
+def project_fisheye_grids_batched(dirs, cam_params, src_w, src_h, R_stab_gpu, rs_rotvec_gpu=None): # batch-elt sugar -> grid_sample [2, H, W, 2]
+    d_rig = torch.matmul(dirs, R_stab_gpu.T) # [H, W, 3]
+    d_lens = torch.einsum("hwc,bkc->bhwk", d_rig, cam_params["R_cams"]) # [2, H, W, 3]
+    u, v, theta, r_px = _rays_to_fisheye_uv(d_lens, cam_params)
+    if rs_rotvec_gpu is not None:
+        n_rs = rs_rotvec_gpu.shape[0]
+        v_idx = (v / max(src_h - 1, 1)).clamp(0.0, 1.0) * (n_rs - 1)
+        i0 = v_idx.long().clamp(0, n_rs - 2)
+        frac = (v_idx - i0.float()).unsqueeze(-1)
+        phi = rs_rotvec_gpu[i0] * (1.0 - frac) + rs_rotvec_gpu[i0 + 1] * frac
+        d_rig_rs = rodrigues_rotate(d_rig.unsqueeze(0).expand(2, -1, -1, -1), -phi)
+        d_lens = torch.einsum("bhwc,bkc->bhwk", d_rig_rs, cam_params["R_cams"])
+        u, v, theta, r_px = _rays_to_fisheye_uv(d_lens, cam_params)
+    # align_corners=False -> Y es UV sikok pontos felpixel-helyes illesztese
+    gx = 2.0 * ((u + 0.5) / src_w) - 1.0
+    gy = 2.0 * ((v + 0.5) / src_h) - 1.0
+    valid = (
+        (theta <= cam_params["max_theta"])
+        & (r_px <= cam_params["max_r"])
+        & (u >= 0.0)
+        & (u <= src_w - 1.0)
+        & (v >= 0.0)
+        & (v <= src_h - 1.0)
+    )
+    oob = cam_params["oob_val"]
+    gx = torch.where(valid, gx, oob)
+    gy = torch.where(valid, gy, oob)
+    return torch.stack([gx, gy], dim=-1) # [2, H, W, 2]
+
+
+def project_fisheye_180_batched_pair(dirs_uv, cam_params, src_w, src_h, R_stab_gpu, rs_rotvec_gpu=None): # fel-felbontasu FP32 vetites + 2x grid upsample 180-hoz
+    d_rig = torch.matmul(dirs_uv, R_stab_gpu.T) # [H/2, W/2, 3]
+    d_lens = torch.einsum("hwc,bkc->bhwk", d_rig, cam_params["R_cams"]) # [2, H/2, W/2, 3]
+    u, v, th, r_px = _rays_to_fisheye_uv(d_lens, cam_params)
+    if rs_rotvec_gpu is not None:
+        n_rs = rs_rotvec_gpu.shape[0]
+        v_idx = (v / max(src_h - 1, 1)).clamp(0.0, 1.0) * (n_rs - 1)
+        i0 = v_idx.long().clamp(0, n_rs - 2)
+        frac = (v_idx - i0.float()).unsqueeze(-1)
+        phi = rs_rotvec_gpu[i0] * (1.0 - frac) + rs_rotvec_gpu[i0 + 1] * frac
+        d_rig_rs = rodrigues_rotate(d_rig.unsqueeze(0).expand(2, -1, -1, -1), -phi)
+        d_lens = torch.einsum("bhwc,bkc->bhwk", d_rig_rs, cam_params["R_cams"])
+        u, v, th, r_px = _rays_to_fisheye_uv(d_lens, cam_params)
+    max_th, max_r, oob = cam_params["max_theta"], cam_params["max_r"], cam_params["oob_val"]
+    v_uv = (th <= max_th) & (r_px <= max_r) & (u >= 0.0) & (u <= src_w - 1.0) & (v >= 0.0) & (v <= src_h - 1.0)
+    gx_uv = 2.0 * ((u + 0.5) / src_w) - 1.0
+    gy_uv = 2.0 * ((v + 0.5) / src_h) - 1.0
+    g_uv = torch.stack([torch.where(v_uv, gx_uv, oob), torch.where(v_uv, gy_uv, oob)], dim=-1)
+    up = F.interpolate(torch.stack([u, v, th, r_px], dim=1), scale_factor=2, mode="bilinear", align_corners=False)
+    uy, vy, thy, ry = up[:, 0], up[:, 1], up[:, 2], up[:, 3]
+    v_y = (thy <= max_th) & (ry <= max_r) & (uy >= 0.0) & (uy <= src_w - 1.0) & (vy >= 0.0) & (vy <= src_h - 1.0)
+    gx_y = 2.0 * ((uy + 0.5) / src_w) - 1.0
+    gy_y = 2.0 * ((vy + 0.5) / src_h) - 1.0
+    g_y = torch.stack([torch.where(v_y, gx_y, oob), torch.where(v_y, gy_y, oob)], dim=-1)
+    return g_y, g_uv
+
+
+def project_fisheye_360_batched_pair(
+    dirs_uv, cam_params, src_w, src_h, R_stab_gpu, rs_rotvec_gpu=None,
+    inv_dist=0.0, feather_px=220.0, feather_th_deg=12.0, edge_margin_px=24.0,
+): # batch-elt fel-felbontasu FP32 360 vetites + 2x grid upsample (Y es UV egyszerre)
+    d_rig = torch.matmul(dirs_uv, R_stab_gpu.T) # [H/2, W/2, 3]
+    d_rig_b = d_rig.unsqueeze(0).expand(2, -1, -1, -1) # [2, H/2, W/2, 3]
+    if inv_dist > 1e-6:
+        c_rel = cam_params["cam_centers_rel"].view(2, 1, 1, 3)
+        d_rig_b = d_rig_b - c_rel * (float(inv_dist) * 1e-3)
+        d_rig_b = d_rig_b / torch.linalg.norm(d_rig_b, dim=-1, keepdim=True).clamp(min=1e-9)
+    d_lens = torch.einsum("bhwc,bkc->bhwk", d_rig_b, cam_params["R_cams"])
+    u, v, th, r_px = _rays_to_fisheye_uv(d_lens, cam_params)
+    if rs_rotvec_gpu is not None:
+        n_rs = rs_rotvec_gpu.shape[0]
+        v_idx = (v / max(src_h - 1, 1)).clamp(0.0, 1.0) * (n_rs - 1)
+        i0 = v_idx.long().clamp(0, n_rs - 2)
+        frac = (v_idx - i0.float()).unsqueeze(-1)
+        phi = rs_rotvec_gpu[i0] * (1.0 - frac) + rs_rotvec_gpu[i0 + 1] * frac
+        d_rig_rs = rodrigues_rotate(d_rig_b, -phi)
+        d_lens = torch.einsum("bhwc,bkc->bhwk", d_rig_rs, cam_params["R_cams"])
+        u, v, th, r_px = _rays_to_fisheye_uv(d_lens, cam_params)
+    max_th, max_r, oob = cam_params["max_theta"], cam_params["max_r"], cam_params["oob_val"]
+    m_px = max(4.0, float(edge_margin_px) * (min(src_w, src_h) / 2880.0))
+    f_px = max(16.0, float(feather_px) * (min(src_w, src_h) / 2880.0))
+    m_th = math.radians(1.0)
+    f_th = math.radians(max(2.0, float(feather_th_deg)))
+    v_uv = (th <= max_th) & (r_px <= max_r) & (u >= 0.0) & (u <= src_w - 1.0) & (v >= 0.0) & (v <= src_h - 1.0)
+    edge_px = torch.minimum(
+        torch.minimum(torch.minimum(u, (src_w - 1.0) - u), torch.minimum(v, (src_h - 1.0) - v)),
+        max_r - r_px,
+    )
+    s = torch.minimum(
+        ((edge_px - m_px) / f_px).clamp(0.0, 1.0),
+        ((max_th - th - m_th) / f_th).clamp(0.0, 1.0),
+    )
+    vs_uv = (s * s * (3.0 - 2.0 * s)) * v_uv.float()
+    gx_uv = 2.0 * ((u + 0.5) / src_w) - 1.0
+    gy_uv = 2.0 * ((v + 0.5) / src_h) - 1.0
+    g_uv = torch.stack([torch.where(v_uv, gx_uv, oob), torch.where(v_uv, gy_uv, oob)], dim=-1)
+    up = F.interpolate(torch.stack([u, v, th, r_px], dim=1), scale_factor=2, mode="bilinear", align_corners=False)
+    uy, vy, thy, ry = up[:, 0], up[:, 1], up[:, 2], up[:, 3]
+    v_y = (thy <= max_th) & (ry <= max_r) & (uy >= 0.0) & (uy <= src_w - 1.0) & (vy >= 0.0) & (vy <= src_h - 1.0)
+    gx_y = 2.0 * ((uy + 0.5) / src_w) - 1.0
+    gy_y = 2.0 * ((vy + 0.5) / src_h) - 1.0
+    g_y = torch.stack([torch.where(v_y, gx_y, oob), torch.where(v_y, gy_y, oob)], dim=-1)
+    return g_y, v_y.unsqueeze(1), g_uv, th.unsqueeze(1), v_uv.unsqueeze(1), vs_uv.unsqueeze(1)
+
+
+def project_fisheye_single_360(
+    dirs, cam_params, cam_idx, src_w, src_h, R_stab_gpu, rs_rotvec_gpu=None,
+    inv_dist=0.0, feather_px=220.0, feather_th_deg=12.0, edge_margin_px=24.0,
+): # 1 lencse -> (grid, theta, valid, v_soft)
+    R_cam = cam_params["R_cams"][cam_idx] # [3, 3]
+    d_rig = torch.matmul(dirs, R_stab_gpu.T) # [H, W, 3]
+    d_rig_eff = d_rig
+    if inv_dist > 1e-6:
+        c_rel = cam_params["cam_centers_rel"][cam_idx] # [3] mm
+        if float((c_rel * c_rel).sum().item()) > 1e-6:
+            d_rig_eff = d_rig - c_rel * (float(inv_dist) * 1e-3)
+            d_rig_eff = d_rig_eff / torch.linalg.norm(d_rig_eff, dim=-1, keepdim=True).clamp(min=1e-9)
+    d_lens = torch.matmul(d_rig_eff, R_cam.T)
+    fx = cam_params["fx"][cam_idx, 0, 0]
+    fy = cam_params["fy"][cam_idx, 0, 0]
+    cx = cam_params["cx"][cam_idx, 0, 0]
+    cy = cam_params["cy"][cam_idx, 0, 0]
+    k0 = cam_params["k0"][cam_idx, 0, 0]
+    k1 = cam_params["k1"][cam_idx, 0, 0]
+    k2 = cam_params["k2"][cam_idx, 0, 0]
+    k3 = cam_params["k3"][cam_idx, 0, 0]
+    k4 = cam_params["k4"][cam_idx, 0, 0]
+    max_th = cam_params["max_theta"][cam_idx, 0, 0]
+    max_r = cam_params["max_r"][cam_idx, 0, 0]
+
+    def proj(dl):
+        x, y, z = dl[..., 0], dl[..., 1], dl[..., 2]
+        r_xy = torch.sqrt(x * x + y * y + 1e-12)
+        th = torch.atan2(r_xy, z)
+        r_d = th * (k0 + th * (k1 + th * (k2 + th * (k3 + th * k4))))
+        sc = r_d / r_xy
+        dx_px = fx * x * sc
+        dy_px = fy * y * sc
+        return dx_px + cx, dy_px + cy, th, torch.sqrt(dx_px * dx_px + dy_px * dy_px)
+
+    u, v, th, r_px = proj(d_lens)
+    if rs_rotvec_gpu is not None:
+        n_rs = rs_rotvec_gpu.shape[0]
+        v_idx = (v / max(src_h - 1, 1)).clamp(0.0, 1.0) * (n_rs - 1)
+        i0 = v_idx.long().clamp(0, n_rs - 2)
+        frac = (v_idx - i0.float()).unsqueeze(-1)
+        phi = rs_rotvec_gpu[i0] * (1.0 - frac) + rs_rotvec_gpu[i0 + 1] * frac
+        d_rig_rs = rodrigues_rotate(d_rig_eff.unsqueeze(0), -phi.unsqueeze(0))[0]
+        d_lens = torch.matmul(d_rig_rs, R_cam.T)
+        u, v, th, r_px = proj(d_lens)
+
+    gx = 2.0 * ((u + 0.5) / src_w) - 1.0
+    gy = 2.0 * ((v + 0.5) / src_h) - 1.0
+    valid = (th <= max_th) & (r_px <= max_r) & (u >= 0.0) & (u <= src_w - 1.0) & (v >= 0.0) & (v <= src_h - 1.0)
+    m_px = max(4.0, float(edge_margin_px) * (min(src_w, src_h) / 2880.0))
+    f_px = max(16.0, float(feather_px) * (min(src_w, src_h) / 2880.0))
+    m_th = math.radians(1.0)
+    f_th = math.radians(max(2.0, float(feather_th_deg)))
+    edge_u = torch.minimum(u, (src_w - 1.0) - u)
+    edge_v = torch.minimum(v, (src_h - 1.0) - v)
+    edge_px = torch.minimum(torch.minimum(edge_u, edge_v), max_r - r_px)
+    s_px = ((edge_px - m_px) / f_px).clamp(0.0, 1.0)
+    s_th = ((max_th - th - m_th) / f_th).clamp(0.0, 1.0)
+    s = torch.minimum(s_px, s_th)
+    v_soft = (s * s * (3.0 - 2.0 * s)) * valid.float()
+    oob = cam_params["oob_val"]
+    grid = torch.stack([torch.where(valid, gx, oob), torch.where(valid, gy, oob)], dim=-1).unsqueeze(0) # [1, H, W, 2]
+    return grid, th.unsqueeze(0).unsqueeze(0), valid.unsqueeze(0).unsqueeze(0), v_soft.unsqueeze(0).unsqueeze(0)
+
+
+def compute_360_blend_weights(
+    th0, valid0, v0_soft, th1, valid1, v1_soft,
+    feather_deg=12.0, mask0=None, mask1=None,
+): # lagy varrat + szimmetrikus hiba elkerules atfedesben
+    feather_rad = math.radians(feather_deg)
+    s = (((th1 - th0) / feather_rad) * 0.5 + 0.5).clamp(0.0, 1.0)
+    sm = s * s * (3.0 - 2.0 * s)
+    w0 = sm * valid0.float()
+    w1 = (1.0 - sm) * valid1.float()
+    take1 = (mask0 * v1_soft).clamp(0.0, 1.0) if mask0 is not None else None
+    take0 = (mask1 * v0_soft).clamp(0.0, 1.0) if mask1 is not None else None
+    if take1 is not None and take0 is not None:
+        t1 = take1 * (1.0 - mask1).clamp(0.0, 1.0)
+        t0 = take0 * (1.0 - mask0).clamp(0.0, 1.0)
+        w0 = torch.maximum(w0 * (1.0 - 0.98 * t1), t0)
+        w1 = torch.maximum(w1 * (1.0 - 0.98 * t0), t1)
+    elif take1 is not None:
+        w0 = w0 * (1.0 - 0.98 * take1)
+        w1 = torch.maximum(w1, take1)
+    elif take0 is not None:
+        w1 = w1 * (1.0 - 0.98 * take0)
+        w0 = torch.maximum(w0, take0)
+    w_sum = w0 + w1 + 1e-6
+    return w0 / w_sum, w1 / w_sum, (valid0 | valid1)
+
+
+def dehaze_360_lens(y_img, uv_img, mask_y, mask_uv, valid_y, strength=1.0): # maszk-vezerelt optikai fatyol-csokkentes 360-hoz (FP16-biztos)
+    pix_dt = y_img.dtype
+    eff_s = min(max(float(strength), 0.0), 1.5)
+    eff_m_y = (mask_y * eff_s).clamp(0.0, 1.0).to(pix_dt)
+    eff_m_uv = (mask_uv * eff_s).clamp(0.0, 1.0).to(uv_img.dtype)
+    w_img = y_img.shape[3]
+    ds = 8 if w_img >= 2000 else (4 if w_img >= 1000 else 2)
+    scale_sig = (w_img / 5760.0) / (ds / 8.0)
+    sig_loc = max(1.0, 14.0 * scale_sig)
+    sig_ring = max(1.5, 20.0 * scale_sig)
+
+    # Kicsinyitett 1/8 skalan FP32 Gauss-szures (pontos es elhanyagolhato koltsegu)
+    W_h = (mask_y < 0.08).float() * valid_y.float()
+    y_ds = F.avg_pool2d(y_img.float(), ds, stride=ds)
+    Wh_ds = F.avg_pool2d(W_h, ds, stride=ds)
+    A_loc = F.interpolate(gaussian_blur(y_ds, sig_loc), size=y_img.shape[2:], mode="bilinear", align_corners=False).to(pix_dt)
+    ring_bg = F.interpolate(
+        gaussian_blur(y_ds * Wh_ds, sig_ring) / (gaussian_blur(Wh_ds, sig_ring) + 1e-4),
+        size=y_img.shape[2:], mode="bilinear", align_corners=False,
+    ).to(pix_dt)
+    veil_lift = (A_loc - ring_bg).clamp(0.0, 28.0)
+    beta = 0.46
+    y_out = ((A_loc - 0.90 * veil_lift * eff_m_y) + (y_img - A_loc) / (1.0 - beta * eff_m_y)).clamp(0.0, 255.0)
+    uv_out = (128.0 + (uv_img - 128.0) * (1.0 + 0.48 * eff_m_uv)).clamp(0.0, 255.0)
+    return y_out, uv_out
+
+
+def _make_norm_xy_grids(h, w, device):
+    yy = torch.linspace(-1.0 + 1.0 / h, 1.0 - 1.0 / h, h, device=device, dtype=torch.float32)
+    xx = torch.linspace(-1.0 + 1.0 / w, 1.0 - 1.0 / w, w, device=device, dtype=torch.float32)
+    return torch.meshgrid(yy, xx, indexing="ij") # (gy, gx)
+
+
+def align_360_seam_local(
+    y0, y1, uv0, uv1, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
+    base_grids, m0_uv=None, m1_uv=None, feather_deg=5.0, max_dx_8=10,
+): # lokalis cirkularis vizszintes varrat-igazitas (1/8 ZNCC + szimmetrikus fel-warp + keskeny 5 fokos varrat)
+    r8 = F.avg_pool2d(y0.float(), 8, 8)
+    s8 = F.avg_pool2d(y1.float(), 8, 8)
+    h8, w8 = r8.shape[2], r8.shape[3]
+    ov8 = F.avg_pool2d(((torch.abs(th0_uv - th1_uv) < math.radians(12.0)) & v0_uv & v1_uv).float(), 4, 4) > 0.5
+    m_ok8 = torch.ones_like(r8)
+    if m0_uv is not None:
+        m_ok8 = m_ok8 * (F.avg_pool2d(m0_uv.float(), 4, 4) < 0.1).float()
+    if m1_uv is not None:
+        m_ok8 = m_ok8 * (F.avg_pool2d(m1_uv.float(), 4, 4) < 0.1).float()
+
+    win = 11
+    pad = win // 2
+
+    def bm(t):
+        tp = F.pad(t, (pad, pad, 0, 0), mode="circular")
+        tp = F.pad(tp, (0, 0, pad, pad), mode="replicate")
+        return F.avg_pool2d(tp, win, stride=1)
+
+    rm = bm(r8)
+    rs = torch.sqrt((bm(r8 * r8) - rm * rm).clamp(min=1e-4))
+    sm = bm(s8)
+    ss = torch.sqrt((bm(s8 * s8) - sm * sm).clamp(min=1e-4))
+    corrs = []
+    for dx in range(-max_dx_8, max_dx_8 + 1):
+        sc = torch.roll(s8, shifts=-dx, dims=3)
+        scm = torch.roll(sm, shifts=-dx, dims=3)
+        scs = torch.roll(ss, shifts=-dx, dims=3)
+        corrs.append((bm(r8 * sc) - rm * scm) / (rs * scs + 1e-4))
+    C = torch.cat(corrs, dim=1)
+    best_c, best_i = C.max(dim=1, keepdim=True)
+    n_c = C.shape[1]
+    cm1 = C.gather(1, (best_i - 1).clamp(0, n_c - 1))
+    cp1 = C.gather(1, (best_i + 1).clamp(0, n_c - 1))
+    denom = cm1 - 2.0 * best_c + cp1
+    sub = torch.where(
+        (best_i > 0) & (best_i < n_c - 1) & (denom.abs() > 1e-5),
+        0.5 * (cm1 - cp1) / denom,
+        torch.zeros_like(best_c),
+    ).clamp(-0.5, 0.5)
+    dx8 = (best_i.float() - float(max_dx_8)) + sub
+    W = (
+        ov8.float()
+        * m_ok8
+        * (((best_c - 0.55) / 0.35).clamp(0.0, 1.0) ** 2)
+        * (((rs - 2.5) / 8.0).clamp(0.0, 1.0) ** 2)
+    )
+
+    def blur_circ(t, sig):
+        rad = max(int(round(3.0 * sig)), 1)
+        x = torch.arange(-rad, rad + 1, dtype=torch.float32, device=t.device)
+        k = torch.exp(-0.5 * (x / sig) ** 2)
+        k /= k.sum()
+        kh = k.view(1, 1, 1, -1)
+        kv = k.view(1, 1, -1, 1)
+        out = F.conv2d(F.pad(t, (rad, rad, 0, 0), mode="circular"), kh)
+        return F.conv2d(F.pad(out, (0, 0, rad, rad), mode="replicate"), kv)
+
+    dx8_sm = blur_circ(dx8 * W, 10.0) / (blur_circ(W, 10.0) + 1e-4)
+    ys_n = torch.linspace(0.0, 1.0, h8, device=y0.device).view(1, 1, h8, 1)
+    lat_w = ((ys_n - 0.08) / 0.08).clamp(0.0, 1.0) * ((0.92 - ys_n) / 0.08).clamp(0.0, 1.0)
+    dx8_sm = dx8_sm * lat_w
+
+    w0_uv0, w1_uv0, _ = compute_360_blend_weights(
+        th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
+        feather_deg=feather_deg, mask0=m0_uv, mask1=m1_uv,
+    )
+    w0_y0 = F.interpolate(w0_uv0, scale_factor=2, mode="bilinear", align_corners=False)
+    w1_y0 = F.interpolate(w1_uv0, scale_factor=2, mode="bilinear", align_corners=False)
+    dx_norm_uv = F.interpolate(dx8_sm, size=uv0.shape[2:], mode="bilinear", align_corners=False) * (2.0 / float(w8))
+    dx_norm_y = F.interpolate(dx8_sm, size=y0.shape[2:], mode="bilinear", align_corners=False) * (2.0 / float(w8))
+
+    (gy_y, gx_y), (gy_uv, gx_uv) = base_grids
+
+    def warp_x(img, shift_norm, gy, gx):
+        gx_w = ((gx + shift_norm[0, 0] + 1.0) % 2.0) - 1.0
+        return F.grid_sample(img, torch.stack([gx_w, gy], dim=-1).unsqueeze(0), mode="bilinear", padding_mode="border", align_corners=False)
+
+    sh0_uv = -w1_uv0 * dx_norm_uv
+    sh1_uv = w0_uv0 * dx_norm_uv
+    sh0_y = -w1_y0 * dx_norm_y
+    sh1_y = w0_y0 * dx_norm_y
+
+    y0_w = warp_x(y0.float(), sh0_y, gy_y, gx_y)
+    y1_w = warp_x(y1.float(), sh1_y, gy_y, gx_y)
+    uv0_w = warp_x(uv0.float(), sh0_uv, gy_uv, gx_uv)
+    uv1_w = warp_x(uv1.float(), sh1_uv, gy_uv, gx_uv)
+
+    v0_wp = warp_x(v0_uv.float(), sh0_uv, gy_uv, gx_uv)
+    v1_wp = warp_x(v1_uv.float(), sh1_uv, gy_uv, gx_uv)
+    vs0_wp = warp_x(vs0_uv.float(), sh0_uv, gy_uv, gx_uv)
+    vs1_wp = warp_x(vs1_uv.float(), sh1_uv, gy_uv, gx_uv)
+    m0_w = warp_x(m0_uv.float(), sh0_uv, gy_uv, gx_uv) if m0_uv is not None else None
+    m1_w = warp_x(m1_uv.float(), sh1_uv, gy_uv, gx_uv) if m1_uv is not None else None
+
+    def erode_1px(v):
+        vp = F.pad(F.pad(v, (1, 1, 0, 0), mode="circular"), (0, 0, 1, 1), mode="replicate")
+        return -F.max_pool2d(-vp, 3, stride=1)
+
+    v0_w = erode_1px(v0_wp) > 0.99
+    v1_w = erode_1px(v1_wp) > 0.99
+    v0_safe = v0_w | (~v1_w)
+    v1_safe = v1_w | (~v0_w)
+    vs0_w = vs0_wp * v0_w.float()
+    vs1_w = vs1_wp * v1_w.float()
+
+    w0_uv, w1_uv, valid_uv = compute_360_blend_weights(
+        th0_uv, v0_safe, vs0_w, th1_uv, v1_safe, vs1_w,
+        feather_deg=feather_deg, mask0=m0_w, mask1=m1_w,
+    )
+    w0_y = F.interpolate(w0_uv, scale_factor=2, mode="bilinear", align_corners=False)
+    w1_y = F.interpolate(w1_uv, scale_factor=2, mode="bilinear", align_corners=False)
+    m0_y_w = F.interpolate(m0_w, scale_factor=2, mode="bilinear", align_corners=False) if m0_w is not None else None
+    m1_y_w = F.interpolate(m1_w, scale_factor=2, mode="bilinear", align_corners=False) if m1_w is not None else None
+    return y0_w, y1_w, uv0_w, uv1_w, w0_y, w1_y, w0_uv, w1_uv, valid_uv, m0_y_w, m1_y_w, m0_w, m1_w
+
+
+def _local_zn(img, win): # lokalis 0-atlagu 1-szorasu normalizalas (expozicio- es vinyetta-fuggetlen)
+    pad = win // 2
+    m = F.avg_pool2d(F.pad(img, (pad, pad, pad, pad), mode="replicate"), win, stride=1)
+    d = img - m
+    s = torch.sqrt(F.avg_pool2d(F.pad(d * d, (pad, pad, pad, pad), mode="replicate"), win, stride=1) + 4.0)
+    return d / s
+
+
+def _rot_xyz_mat(rx, ry, rz, device):
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float32)
+    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
+    Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    return torch.tensor((Rz @ Ry @ Rx).astype(np.float32), device=device)
+
+
+def calibrate_360_seam(
+    mp4_path, cam0, cam1, cam_params, raw_masks_360, src_w, src_h, duration, device, n_samples=3,
+): # automata 4-DOF (rx, ry, rz, 1/D) 360 varrat-illesztes
+    if duration > 1.0 and n_samples > 1:
+        times = np.linspace(duration * 0.2, duration * 0.8, n_samples)
+    else:
+        times = np.array([0.0])
+
+    expected = src_w * src_h
+    pairs = []
+    for ts in times:
+        try:
+            b0 = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-ss", f"{ts:.3f}",
+                "-i", mp4_path, "-map", f"0:v:{cam0['stream_idx']}",
+                "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+            ])
+            b1 = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-ss", f"{ts:.3f}",
+                "-i", mp4_path, "-map", f"0:v:{cam1['stream_idx']}",
+                "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+            ])
+        except subprocess.CalledProcessError:
+            continue
+        if len(b0) < expected or len(b1) < expected:
+            continue
+        y0_s = torch.from_numpy(np.frombuffer(b0[:expected], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
+        y1_s = torch.from_numpy(np.frombuffer(b1[:expected], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
+        pairs.append((y0_s, y1_s))
+
+    if not pairs:
+        print("FIGYELEM: 360 varrat auto-igazitas kihagyva (nincs mintakepkocka).")
+        return 0.0
+
+    R_id = torch.eye(3, dtype=torch.float32, device=device)
+    R1_orig = cam_params["R_cams"][1].clone()
+    raw_m0, raw_m1 = raw_masks_360[0], raw_masks_360[1]
+
+    def build_stage(w_eq, h_eq, blur_s, win):
+        dirs = build_base_dirs_360(w_eq, h_eq, device)
+        g0, th0, v0, _ = project_fisheye_single_360(dirs, cam_params, 0, src_w, src_h, R_id)
+        m0_ok = (F.grid_sample(raw_m0, g0, mode="bilinear", padding_mode="zeros", align_corners=False) < 0.05) if raw_m0 is not None else True
+        lat_ok = torch.zeros_like(v0)
+        y_pad = int(round(h_eq * 0.16))
+        lat_ok[:, :, y_pad:h_eq - y_pad, :] = True
+        base_ok = v0 & lat_ok & m0_ok
+        z0_list = []
+        for y0_s, _ in pairs:
+            y0_e = F.grid_sample(y0_s, g0, mode="bilinear", padding_mode="zeros", align_corners=False)
+            if blur_s > 0.0:
+                y0_e = gaussian_blur(y0_e, blur_s)
+            z0_list.append(_local_zn(y0_e, win))
+        return dirs, th0, base_ok, z0_list
+
+    def eval_stage(dirs, th0, base_ok, z0_list, blur_s, win, rx, ry, rz, inv_d):
+        cp = dict(cam_params)
+        cp["R_cams"] = cam_params["R_cams"].clone()
+        cp["R_cams"][1] = R1_orig @ _rot_xyz_mat(rx, ry, rz, device)
+        g1, th1, v1, _ = project_fisheye_single_360(dirs, cp, 1, src_w, src_h, R_id, inv_dist=inv_d)
+        ov = base_ok & v1 & (torch.abs(th0 - th1) < math.radians(10.0))
+        if raw_m1 is not None:
+            m1_ok = F.grid_sample(raw_m1, g1, mode="bilinear", padding_mode="zeros", align_corners=False) < 0.05
+            ov = ov & m1_ok
+        if int(ov.sum().item()) < 50:
+            return -2.0
+        tot = 0.0
+        for (_, y1_s), z0 in zip(pairs, z0_list):
+            y1_e = F.grid_sample(y1_s, g1, mode="bilinear", padding_mode="zeros", align_corners=False)
+            if blur_s > 0.0:
+                y1_e = gaussian_blur(y1_e, blur_s)
+            z1 = _local_zn(y1_e, win)
+            tot += float((z0[ov] * z1[ov]).mean().item())
+        return tot / len(pairs)
+
+    with torch.no_grad():
+        # 1. durva racskereses 720x360-on
+        dirs_c, th0_c, ok_c, z0_c = build_stage(720, 360, 1.5, 21)
+        best_c, best_p = -9.0, [0.0, 0.0, 0.0, 0.0]
+        for ry_d in np.linspace(-2.5, 2.5, 11):
+            for rz_d in np.linspace(-1.5, 1.5, 7):
+                for inv_d in (0.0, 0.3, 0.6, 0.9):
+                    sc = eval_stage(dirs_c, th0_c, ok_c, z0_c, 1.5, 21, 0.0, math.radians(ry_d), math.radians(rz_d), inv_d)
+                    if sc > best_c:
+                        best_c = sc
+                        best_p = [0.0, math.radians(ry_d), math.radians(rz_d), inv_d]
+
+        # 2. finom koordinata-leszallas 1440x720-on
+        dirs_f, th0_f, ok_f, z0_f = build_stage(1440, 720, 0.0, 15)
+        init_corr = eval_stage(dirs_f, th0_f, ok_f, z0_f, 0.0, 15, 0.0, 0.0, 0.0, 0.0)
+        p = list(best_p)
+        opt_corr = eval_stage(dirs_f, th0_f, ok_f, z0_f, 0.0, 15, *p)
+        steps = [math.radians(0.4), math.radians(0.4), math.radians(0.4), 0.15]
+        lims = [math.radians(2.5), math.radians(3.0), math.radians(2.5), 1.5]
+        for _ in range(6):
+            for k in range(4):
+                for sgn in (-1.0, 1.0):
+                    cand = list(p)
+                    cand[k] += sgn * steps[k]
+                    if k == 3:
+                        cand[k] = max(0.0, min(lims[k], cand[k]))
+                    else:
+                        cand[k] = max(-lims[k], min(lims[k], cand[k]))
+                    sc = eval_stage(dirs_f, th0_f, ok_f, z0_f, 0.0, 15, *cand)
+                    if sc > opt_corr:
+                        opt_corr = sc
+                        p = cand
+            steps = [s * 0.5 for s in steps]
+
+    if opt_corr > init_corr + 0.015 and opt_corr > 0.05:
+        cam_params["R_cams"][1] = R1_orig @ _rot_xyz_mat(p[0], p[1], p[2], device)
+        d_str = f"{1.0 / p[3]:.2f}m" if p[3] > 1e-4 else "inf"
+        print(
+            f"360 varrat auto-igazitas ({len(pairs)} minta): "
+            f"rx={math.degrees(p[0]):+.2f} deg, ry={math.degrees(p[1]):+.2f} deg, rz={math.degrees(p[2]):+.2f} deg, "
+            f"D={d_str} (corr {init_corr:.4f} -> {opt_corr:.4f})"
+        )
+        return float(p[3])
+
+    print(
+        f"360 varrat auto-igazitas kihagyva (nincs eleg javulas: corr {init_corr:.4f} -> {opt_corr:.4f})."
+    )
+    return 0.0
+
+
+def get_video_info(path): # ffprobe JSON alapjan felbontas, fps es frame szam
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration",
+        "-show_entries", "format=duration",
+        "-of", "json",
+        path,
+    ]
+    data = json.loads(subprocess.check_output(cmd, text=True))
+    stream = data["streams"][0]
+    w = int(stream["width"])
+    h = int(stream["height"])
+    fps_str = stream["r_frame_rate"]
+    num, den = map(int, fps_str.split("/"))
+    fps = num / den
+    nb_raw = stream.get("nb_frames")
+    nb_frames = int(nb_raw) if nb_raw is not None and str(nb_raw).isdigit() else 0
+    if nb_frames <= 0:
+        dur_raw = stream.get("duration") or data.get("format", {}).get("duration")
+        if dur_raw is not None:
+            try:
+                dur = float(dur_raw)
+                if dur > 0:
+                    nb_frames = int(round(dur * fps))
+            except ValueError:
+                pass
+    return w, h, fps, nb_frames, fps_str
+
+
+def estimate_clip_noise(mp4_path, stream_idx, src_w, src_h, duration, n_samples=5): # blokkos Laplacian p15 zajbecsles
+    if duration > 1.0 and n_samples > 1:
+        times = np.linspace(duration * 0.05, duration * 0.95, n_samples)
+    else:
+        times = np.array([0.0])
+
+    y0, y1 = int(src_h * 0.15), int(src_h * 0.85)
+    x0, x1 = int(src_w * 0.15), int(src_w * 0.85)
+    frame_noises = []
+    expected = src_w * src_h
+    inv_sqrt20 = 1.0 / math.sqrt(20.0)
+
+    for ts in times:
+        cmd = [
+            "ffmpeg", "-v", "error", "-ss", f"{ts:.3f}",
+            "-i", mp4_path, "-map", f"0:v:{stream_idx}",
+            "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        ]
+        try:
+            raw = subprocess.check_output(cmd)
+        except subprocess.CalledProcessError:
+            continue
+        if len(raw) < expected:
+            continue
+        img = np.frombuffer(raw[:expected], dtype=np.uint8).reshape(src_h, src_w).astype(np.float32)
+        blocks = []
+        for by in range(y0, y1 - 64, 64):
+            for bx in range(x0, x1 - 64, 64):
+                b = img[by:by + 64, bx:bx + 64]
+                lap = (-4.0 * b[1:-1, 1:-1] + b[:-2, 1:-1] + b[2:, 1:-1] + b[1:-1, :-2] + b[1:-1, 2:])
+                blocks.append(float(np.std(lap)) * inv_sqrt20)
+        if blocks:
+            frame_noises.append(float(np.percentile(blocks, 15)))
+
+    if not frame_noises:
+        return 0.65 # biztonsagos kozepes alapertelmezes hiba eseten
+    return float(np.median(frame_noises))
+
+
+def resolve_auto_quality(mp4_path, stream_idx, src_w, src_h, duration, iso_med, sharpen_arg, denoise_arg):
+    if sharpen_arg is not None and denoise_arg is not None:
+        return float(sharpen_arg), float(denoise_arg)
+
+    flat_noise = estimate_clip_noise(mp4_path, stream_idx, src_w, src_h, duration)
+    s_img = max(0.0, min(1.0, (flat_noise - 0.35) / 0.90))
+    if iso_med is not None and iso_med > 0:
+        s_iso = max(0.0, min(1.0, math.log2(max(iso_med, 50.0) / 80.0) / 3.5))
+        score = 0.65 * s_img + 0.35 * s_iso
+        iso_str = f"{iso_med:.0f}"
+    else:
+        score = s_img
+        iso_str = "n/a"
+
+    if score < 0.12:
+        auto_dn, auto_sh, scene = 0.0, 0.35, "kulteri/tiszta"
+    else:
+        auto_dn = round(0.15 + 0.45 * score, 2)
+        auto_sh = round(0.38 - 0.20 * score, 2)
+        scene = "belteri/kozepes" if score < 0.65 else "sotet/zajos"
+
+    final_sh = auto_sh if sharpen_arg is None else float(sharpen_arg)
+    final_dn = auto_dn if denoise_arg is None else float(denoise_arg)
+    print(
+        f"Auto minoseg ({scene}): FlatNoise={flat_noise:.2f}, ISO={iso_str} (score={score:.2f}) -> "
+        f"denoise={final_dn:.2f}{' (kezi)' if denoise_arg is not None else ' (auto)'}, "
+        f"sharpen={final_sh:.2f}{' (kezi)' if sharpen_arg is not None else ' (auto)'}"
+    )
+    return final_sh, final_dn
+
+
+def _mp4_box(btype, payload):
+    return struct.pack(">I4s", 8 + len(payload), btype) + payload
+
+
+def _read_box_hdr(buf, pos, limit=None):
+    if limit is not None and pos + 8 > limit:
+        return None
+    sz, bt = struct.unpack_from(">I4s", buf, pos)
+    hdr = 8
+    if sz == 1:
+        if limit is not None and pos + 16 > limit:
+            return None
+        sz = struct.unpack_from(">Q", buf, pos + 8)[0]
+        hdr = 16
+    elif sz == 0:
+        sz = (limit - pos) if limit is not None else 0
+    if sz < hdr:
+        return None
+    return sz, bt, hdr
+
+
+def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono"): # streamelt Spatial Media v2 (st3d + sv3d/equi) MP4 iras
+    mode_map = {"mono": 0, "top-bottom": 1, "left-right": 2}
+    if stereo_mode not in mode_map:
+        raise ValueError(f"Ismeretlen stereo_mode: {stereo_mode!r}")
+
+    st3d = _mp4_box(b"st3d", struct.pack(">IB", 0, mode_map[stereo_mode]))
+    svhd = _mp4_box(b"svhd", struct.pack(">I", 0) + b"vuze_cuda_render\x00")
+    prhd = _mp4_box(b"prhd", struct.pack(">Iiii", 0, 0, 0, 0))
+    equi = _mp4_box(b"equi", struct.pack(">IIIII", 0, 0, 0, 0, 0))
+    sv3d = _mp4_box(b"sv3d", svhd + _mp4_box(b"proj", prhd + equi))
+    add_bytes = st3d + sv3d
+
+    file_size = os.path.getsize(mp4_path)
+    moov_pos = moov_sz = moov_hdr = None
+    mdat_pos = None
+
+    with open(mp4_path, "rb") as f:
+        pos = 0
+        while pos + 8 <= file_size:
+            f.seek(pos)
+            raw = f.read(16)
+            if len(raw) < 8:
+                break
+            sz, bt = struct.unpack_from(">I4s", raw, 0)
+            hdr = 8
+            if sz == 1:
+                if len(raw) < 16:
+                    break
+                sz = struct.unpack_from(">Q", raw, 8)[0]
+                hdr = 16
+            elif sz == 0:
+                sz = file_size - pos
+            if sz < hdr:
+                break
+            if bt == b"moov":
+                moov_pos, moov_sz, moov_hdr = pos, sz, hdr
+            elif bt == b"mdat" and mdat_pos is None:
+                mdat_pos = pos
+            pos += sz
+
+        if moov_pos is None:
+            raise RuntimeError(f"Nem talalhato moov box: {mp4_path}")
+        f.seek(moov_pos)
+        moov = bytearray(f.read(moov_sz))
+
+    def find_child(buf, start, stop, target):
+        p = start
+        while p + 8 <= stop:
+            info = _read_box_hdr(buf, p, stop)
+            if info is None:
+                break
+            sz, bt, hdr = info
+            if bt == target:
+                return p, sz, hdr
+            p += sz
+        return None
+
+    # Video track (hdlr == b'vide') -> mdia -> minf -> stbl -> stsd -> elso sample entry
+    p = moov_hdr
+    target_chain = None
+    while p + 8 <= len(moov):
+        info = _read_box_hdr(moov, p, len(moov))
+        if info is None:
+            break
+        t_sz, t_bt, t_hdr = info
+        if t_bt == b"trak":
+            mdia = find_child(moov, p + t_hdr, p + t_sz, b"mdia")
+            if mdia:
+                hdlr = find_child(moov, mdia[0] + mdia[2], mdia[0] + mdia[1], b"hdlr")
+                if hdlr and hdlr[0] + hdlr[2] + 12 <= len(moov) and moov[hdlr[0] + hdlr[2] + 8:hdlr[0] + hdlr[2] + 12] == b"vide":
+                    minf = find_child(moov, mdia[0] + mdia[2], mdia[0] + mdia[1], b"minf")
+                    stbl = find_child(moov, minf[0] + minf[2], minf[0] + minf[1], b"stbl") if minf else None
+                    stsd = find_child(moov, stbl[0] + stbl[2], stbl[0] + stbl[1], b"stsd") if stbl else None
+                    if stsd:
+                        se_pos = stsd[0] + stsd[2] + 8 # version/flags (4) + entry_count (4)
+                        se_info = _read_box_hdr(moov, se_pos, stsd[0] + stsd[1])
+                        if se_info is not None:
+                            se_sz, _, se_hdr = se_info
+                            target_chain = [
+                                (0, moov_sz, moov_hdr),
+                                (p, t_sz, t_hdr),
+                                mdia, minf, stbl, stsd,
+                                (se_pos, se_sz, se_hdr),
+                            ]
+                            break
+        p += t_sz
+
+    if target_chain is None:
+        raise RuntimeError(f"Nem talalhato video sav a moov-ban: {mp4_path}")
+
+    se_pos, se_sz, _ = target_chain[-1]
+    se_end = se_pos + se_sz
+    child_start = se_pos + 86 # fix VisualSampleEntry fejlec (hev1/hvc1/avc1)
+    if child_start > se_end:
+        raise RuntimeError(f"Ervenytelen VisualSampleEntry meret ({se_sz}): {mp4_path}")
+
+    # Idempotens takaritas: meglevo st3d / sv3d gyermek boxok eltavolitasa
+    kept_children = bytearray()
+    cp = child_start
+    removed_bytes = 0
+    while cp + 8 <= se_end:
+        info = _read_box_hdr(moov, cp, se_end)
+        if info is None:
+            kept_children.extend(moov[cp:se_end])
+            break
+        csz, cbt, _ = info
+        if cbt in (b"st3d", b"sv3d"):
+            removed_bytes += csz
+        else:
+            kept_children.extend(moov[cp:cp + csz])
+        cp += csz
+
+    new_children = bytes(kept_children) + add_bytes
+    delta = len(add_bytes) - removed_bytes
+    old_moov_len = moov_sz
+
+    # Meretek frissitese az osszes szulo boxban (sample_entry -> stsd -> stbl -> minf -> mdia -> trak -> moov)
+    for bpos, bsz, bhdr in target_chain:
+        new_sz = bsz + delta
+        if bhdr == 16:
+            struct.pack_into(">Q", moov, bpos + 8, new_sz)
+        else:
+            if new_sz > 0xFFFFFFFF:
+                raise RuntimeError("A 32-bites MP4 box meret tulcsordulna (64-bit fejlec szukseges).")
+            struct.pack_into(">I", moov, bpos, new_sz)
+
+    moov[child_start:se_end] = new_children
+    old_moov_end = moov_pos + old_moov_len
+    moov_before_mdat = (mdat_pos is not None and moov_pos < mdat_pos)
+
+    if not moov_before_mdat and delta == 0:
+        with open(mp4_path, "r+b") as f:
+            f.seek(moov_pos)
+            f.write(moov)
+        return
+
+    if not moov_before_mdat and old_moov_end == file_size:
+        # Gyors ut (ffmpeg utan a moov a fajl vegen van -> nincs stco/co64 eltolas)
+        with open(mp4_path, "r+b") as f:
+            f.seek(moov_pos)
+            f.write(moov)
+            f.truncate()
+        return
+
+    if moov_before_mdat and delta != 0:
+        def fix_offsets(buf, start, stop):
+            q = start
+            while q + 8 <= stop:
+                info = _read_box_hdr(buf, q, stop)
+                if info is None:
+                    break
+                sz, bt, hdr = info
+                if bt in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+                    fix_offsets(buf, q + hdr, min(q + sz, stop))
+                elif bt == b"stco":
+                    cnt = struct.unpack_from(">I", buf, q + hdr + 4)[0]
+                    for i in range(cnt):
+                        o = q + hdr + 8 + i * 4
+                        val = struct.unpack_from(">I", buf, o)[0]
+                        if val >= old_moov_end:
+                            nv = val + delta
+                            if nv < 0 or nv > 0xFFFFFFFF:
+                                raise RuntimeError("stco 32-bit eltolas tulcsordulas.")
+                            struct.pack_into(">I", buf, o, nv)
+                elif bt == b"co64":
+                    cnt = struct.unpack_from(">I", buf, q + hdr + 4)[0]
+                    for i in range(cnt):
+                        o = q + hdr + 8 + i * 8
+                        val = struct.unpack_from(">Q", buf, o)[0]
+                        if val >= old_moov_end:
+                            nv = val + delta
+                            if nv < 0:
+                                raise RuntimeError("co64 eltolas negativ.")
+                            struct.pack_into(">Q", buf, o, nv)
+                q += sz
+        fix_offsets(moov, 0, len(moov))
+
+    # Streamelt ujrairas 16 MB-os darabokban (>4 GB fajlokhoz is biztonsagos)
+    tmp_path = mp4_path + ".spatial.tmp"
+    chunk_sz = 16 * 1024 * 1024
+    try:
+        with open(mp4_path, "rb") as fin, open(tmp_path, "wb") as fout:
+            rem = moov_pos
+            while rem > 0:
+                buf = fin.read(min(chunk_sz, rem))
+                if not buf:
+                    break
+                fout.write(buf)
+                rem -= len(buf)
+            fout.write(moov)
+            fin.seek(old_moov_end)
+            while True:
+                buf = fin.read(chunk_sz)
+                if not buf:
+                    break
+                fout.write(buf)
+        os.replace(tmp_path, mp4_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def apply_spatial_metadata(mp4_path, stereo_mode="left-right"): # VLC-kompatibilis Spatial Media v1 + v2 metadata beleirasa
+    if stereo_mode == "mono":
+        inject_mp4_spatial_v2(mp4_path, stereo_mode="mono")
+        print(f"Spatial Media v2 (st3d=0 + sv3d/equi) beleirva: {mp4_path}")
+
+    exiftool = shutil.which("exiftool") or shutil.which("exiftool.exe")
+    if not exiftool:
+        print("FIGYELEM: exiftool nem talalhato a PATH-ban, XMP metadata kihagyva.")
+        return
+
+    cmd = [
+        exiftool, "-overwrite_original", "-n", "-api", "largefilesupport",
+        "-XMP-GSpherical:Spherical=true",
+        "-XMP-GSpherical:Stitched=true",
+        f"-XMP-GSpherical:StereoMode={stereo_mode}",
+        "-XMP-GSpherical:ProjectionType=equirectangular",
+        mp4_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0:
+        print(f"Spatial metadata beleirva ({stereo_mode}, VLC-kompatibilis): {mp4_path}")
+    else:
+        print(f"FIGYELEM: exiftool hiba ({res.stderr.strip()}), XMP metadata kihagyva.")
+
+
+def _put_with_stop(q, item, stop_event):
+    while not stop_event.is_set():
+        try:
+            q.put(item, timeout=0.5)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+def reader_worker(dec_left, dec_right, frame_bytes, q_in, stop_event, err_box): # deadlock-vedett olvaso szal
+    try:
+        while not stop_event.is_set():
+            b_left = dec_left.stdout.read(frame_bytes)
+            b_right = dec_right.stdout.read(frame_bytes)
+            if len(b_left) < frame_bytes or len(b_right) < frame_bytes:
+                _put_with_stop(q_in, None, stop_event)
+                break
+            if not _put_with_stop(q_in, (b_left, b_right), stop_event):
+                break
+    except Exception as e:
+        err_box.append(f"Olvaso szal hiba: {e}")
+        stop_event.set()
+
+
+def writer_worker(enc, q_out, stop_event, err_box, out_slots_np=None, q_free=None): # deadlock-vedett aszinkron iro szal
+    try:
+        while not stop_event.is_set():
+            try:
+                item = q_out.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            if out_slots_np is not None:
+                slot_idx, ev_copy = item
+                try:
+                    ev_copy.synchronize()
+                    enc.stdin.write(memoryview(out_slots_np[slot_idx]))
+                finally:
+                    q_free.put(slot_idx)
+            else:
+                enc.stdin.write(memoryview(item))
+    except Exception as e:
+        err_box.append(f"Iro szal hiba: {e}")
+        stop_event.set()
+
+
+def render_vuze(
+    mp4_path,
+    out_path,
+    mode="both",
+    eye_size=2880,
+    cq=17,
+    smooth_sec=0.8,
+    imu_map="-y,x,z",
+    sync_ms=None,
+    gyro_scale=1.0,
+    kp=None,
+    ki=None,
+    swap_eyes=False,
+    all_audio=False,
+    bit10=True,
+    sharpen=None,
+    denoise=None,
+    rs_ms=15.0,
+    lens_repair="auto",
+    repair_strength=1.0,
+    repair_stride=2,
+    seam_align=True,
+    northlock=1,
+    temporal_repair=True,
+): # optimalizalt batch-elt CUDA + 10-bit NVENC pipeline
+    if eye_size <= 0 or eye_size % 2 != 0:
+        raise ValueError(f"Az --eye erteknek pozitiv paros szamnak kell lennie, kapott: {eye_size}")
+    if mode not in ("none", "shake", "horizon", "both"):
+        raise ValueError(f"Ismeretlen stabilizacio mod: {mode!r}")
+    if sharpen is not None and not (0.0 <= sharpen <= 1.0):
+        raise ValueError(f"A --sharpen erteknek 0.0 es 1.0 kozott kell lennie, kapott: {sharpen}")
+    if denoise is not None and not (0.0 <= denoise <= 1.0):
+        raise ValueError(f"A --denoise erteknek 0.0 es 1.0 kozott kell lennie, kapott: {denoise}")
+
+    use_cuda = torch.cuda.is_available()
+    device = torch.device("cuda" if use_cuda else "cpu")
+    if not use_cuda:
+        print("FIGYELEM: CUDA nem elerheto, CPU dekodolas + libx265 enkoder hasznalata.")
+
+    atoms = extract_vuze_atoms(mp4_path)
+    cam_set = parse_opencv_yaml(atoms["cali"])
+    lcrp = [int(x) for x in atoms["lcrp"].decode().split()[:2]]
+    rcrp = [int(x) for x in atoms["rcrp"].decode().split()[:2]]
+    scfg = atoms.get("scfg", b"180").decode("ascii", errors="ignore").strip()
+    is_360 = (scfg == "360")
+    if is_360:
+        print("Mod: 2D 360 equirectangular (mono)")
+        left_eye, right_eye = resolve_cam_mapping_360(cam_set, lcrp, rcrp) # left_eye=CAM_0 elso, right_eye=CAM_1 hatso
+    else:
+        print("Mod: 3D 180 SBS (left-right)")
+        left_eye, right_eye = resolve_eye_mapping(cam_set, lcrp, rcrp, swap_eyes=swap_eyes)
+    src_w, src_h, fps, nb_frames, fps_str = get_video_info(mp4_path)
+    if src_w % 2 != 0 or src_h % 2 != 0:
+        raise ValueError(f"A forras felbontas ({src_w}x{src_h}) nem paros.")
+
+    bmdt_info = parse_bmdt(atoms["bmdt"]) if "bmdt" in atoms else None
+    iso_med = bmdt_info["iso_med"] if bmdt_info is not None else None
+
+    if mode == "none" and rs_ms == 0.0:
+        stab_mats = [np.eye(3, dtype=np.float32)]
+        rs_rotvecs = None
+    else:
+        if bmdt_info is None:
+            raise ValueError("Nincs bmdt atom a fajlban (stabilizaciohoz / rolling shutterhez szukseges, vagy hasznalj --stab none).")
+        t_imu, gyro, acc = bmdt_info["t"], bmdt_info["gyro"], bmdt_info["acc"]
+        if nb_frames <= 0:
+            nb_frames = max(int(round((t_imu[-1] - t_imu[0]) * fps)), 1)
+            print(f"FIGYELEM: nb_frames hianyzik, becsult kepkockaszam IMU alapjan: {nb_frames}")
+        kp_eff, ki_eff = resolve_auto_mahony_gains(t_imu, gyro, acc, imu_map, kp, ki)
+        sync_ms_eff = resolve_auto_sync_ms(
+            mp4_path, left_eye["stream_idx"], bmdt_info, nb_frames, fps, imu_map, gyro_scale, sync_ms
+        )
+        use_northlock = bool(is_360 and int(northlock) == 1 and mode != "none")
+        stab_mats, rs_rotvecs = compute_stab_matrices(
+            t_imu, gyro, acc, nb_frames, fps, mode,
+            smooth_sec=smooth_sec, imu_map=imu_map, sync_ms=sync_ms_eff,
+            gyro_scale=gyro_scale, kp=kp_eff, ki=ki_eff, rs_ms=rs_ms,
+            northlock=use_northlock,
+        )
+
+    duration = (nb_frames / fps) if (nb_frames > 0 and fps > 0) else 0.0
+    sharpen, denoise = resolve_auto_quality(
+        mp4_path, left_eye["stream_idx"], src_w, src_h, duration, iso_med, sharpen, denoise
+    )
+
+    out_w, out_h = eye_size * 2, eye_size
+    if is_360:
+        dirs_y = build_base_dirs_360(out_w, out_h, device)
+        dirs_uv = build_base_dirs_360(out_w // 2, out_h // 2, device)
+    else:
+        dirs_y = build_base_dirs_180(eye_size, eye_size, device)
+        dirs_uv = build_base_dirs_180(eye_size // 2, eye_size // 2, device)
+    cam_params = prepare_batched_cam_params(
+        [cam_set[left_eye["cam_key"]], cam_set[right_eye["cam_key"]]],
+        [left_eye["crop"], right_eye["crop"]],
+        device,
+    )
+
+    serial = atoms.get("slno", b"").decode("ascii", errors="ignore").strip()
+    defect_profile = load_defect_profile(serial, lens_repair)
+    repair_states = None
+    raw_masks_360 = [None, None]
+    mask_strengths_360 = [1.0, 1.0]
+    if defect_profile is not None:
+        if is_360:
+            # 360 modban lencse-fuggetlen (CAM_0 / CAM_1) lagy maszk-atvetel + optikai fatyol-csokkentes
+            sensor_size = defect_profile.get("sensor_size", [3040, 3040])
+            base_dir = defect_profile["_base_dir"]
+            cams_info = (left_eye, right_eye)
+            active_cams = []
+            for d in defect_profile["defects"]:
+                ck = d.get("cam_key")
+                if ck == cams_info[0]["cam_key"]:
+                    ci = 0
+                elif ck == cams_info[1]["cam_key"]:
+                    ci = 1
+                else:
+                    continue
+                mp = os.path.join(base_dir, d["mask_png"])
+                if os.path.isfile(mp):
+                    s_np = read_gray_png(mp, int(sensor_size[0]), int(sensor_size[1]))
+                    s_t = torch.from_numpy(s_np).unsqueeze(0).unsqueeze(0).to(device).float()
+                    m_c = crop_sensor_mask_for_video(s_t, cams_info[ci]["crop"], src_w, src_h)
+                    raw_masks_360[ci] = m_c if raw_masks_360[ci] is None else torch.maximum(raw_masks_360[ci], m_c)
+                    mask_strengths_360[ci] = float(d.get("strength", 1.15))
+                    if ck not in active_cams:
+                        active_cams.append(ck)
+            if active_cams:
+                print(f"360 varrat-maszk aktiv ({', '.join(active_cams)}): lagy atvetel a masik lencserol + optikai dehaze.")
+        else:
+            repair_states = prepare_video_repair(
+                defect_profile, cam_set, left_eye, right_eye, src_w, src_h, eye_size, device
+            )
+            track_video_4p_pass1(
+                mp4_path, repair_states, left_eye, right_eye,
+                dirs_y, cam_params, stab_mats, rs_rotvecs,
+                src_w, src_h, nb_frames, use_cuda, device,
+                stride=repair_stride,
+            )
+
+    inv_dist_360 = 0.0
+    if is_360 and seam_align:
+        inv_dist_360 = calibrate_360_seam(
+            mp4_path, left_eye, right_eye, cam_params, raw_masks_360, src_w, src_h, duration, device
+        )
+
+    temporal_states = None
+    if is_360 and defect_profile is not None and repair_strength > 0.0 and temporal_repair and mode != "none":
+        temporal_states = prepare_360_temporal_donors(
+            mp4_path, defect_profile, cam_set, left_eye, right_eye, cam_params, raw_masks_360,
+            dirs_uv, stab_mats, rs_rotvecs, inv_dist_360,
+            src_w, src_h, out_w, out_h, fps, nb_frames, device,
+            project_360_fn=project_fisheye_360_batched_pair,
+            blend_weights_fn=compute_360_blend_weights,
+        )
+
+    base_grids_360 = None
+    if is_360 and seam_align:
+        base_grids_360 = (
+            _make_norm_xy_grids(out_h, out_w, device),
+            _make_norm_xy_grids(out_h // 2, out_w // 2, device),
+        )
+
+    hw_dec = ["-hwaccel", "cuda"] if use_cuda else []
+    dec_left = subprocess.Popen(
+        ["ffmpeg", "-v", "error"] + hw_dec + [
+            "-i", mp4_path, "-map", f"0:v:{left_eye['stream_idx']}",
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    dec_right = subprocess.Popen(
+        ["ffmpeg", "-v", "error"] + hw_dec + [
+            "-i", mp4_path, "-map", f"0:v:{right_eye['stream_idx']}",
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+        ],
+        stdout=subprocess.PIPE,
+    )
+
+    audio_map = "1:a?" if all_audio else "1:a:0?"
+    if use_cuda:
+        if bit10:
+            in_pix_fmt = "p010le"
+            out_pix_fmt = "p010le"
+            profile_args = ["-profile:v", "main10"]
+        else:
+            in_pix_fmt = "yuv420p"
+            out_pix_fmt = "yuv420p"
+            profile_args = []
+        v_enc_args = [
+            "-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "hq",
+        ] + profile_args + [
+            "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
+            "-multipass", "fullres", "-spatial-aq", "1", "-aq-strength", "8",
+            "-temporal-aq", "1", "-rc-lookahead", "32", "-b_ref_mode", "middle",
+        ]
+    else:
+        if bit10:
+            in_pix_fmt = "yuv420p10le"
+            out_pix_fmt = "yuv420p10le"
+            v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq), "-profile:v", "main10"]
+        else:
+            in_pix_fmt = "yuv420p"
+            out_pix_fmt = "yuv420p"
+            v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq)]
+
+    print(
+        f"Pipeline: {'10-bit' if bit10 else '8-bit'} ({in_pix_fmt}) | "
+        f"Denoise={denoise:.2f} | CAS sharpen={sharpen:.2f} | Rolling shutter={rs_ms:.1f} ms | fps={fps_str}"
+    )
+
+    enc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", in_pix_fmt,
+            "-s", f"{out_w}x{out_h}", "-r", fps_str,
+            "-i", "-", "-i", mp4_path,
+            "-map", "0:v:0", "-map", audio_map,
+        ] + v_enc_args + [
+            "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709",
+            "-pix_fmt", out_pix_fmt, "-c:a", "copy", out_path,
+        ],
+        stdin=subprocess.PIPE,
+    )
+
+    y_size = src_w * src_h
+    frame_bytes = y_size * 3 // 2
+    # Dupla pinned bemeneti buffer (H2D DMA versenyhelyzet nelkul, slot event-tel)
+    raw_cpu_slots = [torch.empty((2, frame_bytes), dtype=torch.uint8, pin_memory=use_cuda) for _ in range(2)]
+    raw_cpu_nps = [s.numpy() for s in raw_cpu_slots]
+    in_events = [None, None]
+    pix_dtype = torch.float16 if use_cuda else torch.float32
+
+    out_numel = out_w * out_h * 3 // 2
+    out_dtype = torch.uint16 if bit10 else torch.uint8
+    if use_cuda:
+        n_out_slots = 6
+        out_slots = [torch.empty(out_numel, dtype=out_dtype, pin_memory=True) for _ in range(n_out_slots)]
+        out_slots_np = [s.numpy() for s in out_slots]
+        q_free = queue.Queue(maxsize=n_out_slots)
+        for s_i in range(n_out_slots):
+            q_free.put(s_i)
+        copy_stream = torch.cuda.Stream()
+    else:
+        out_slots = out_slots_np = q_free = copy_stream = None
+
+    q_in = queue.Queue(maxsize=4)
+    q_out = queue.Queue(maxsize=6)
+    stop_event = threading.Event()
+    err_box = []
+
+    t_read = threading.Thread(
+        target=reader_worker,
+        args=(dec_left, dec_right, frame_bytes, q_in, stop_event, err_box),
+        daemon=True,
+    )
+    t_write = threading.Thread(
+        target=writer_worker,
+        args=(enc, q_out, stop_event, err_box, out_slots_np, q_free),
+        daemon=True,
+    )
+    t_read.start()
+    t_write.start()
+
+    idx = 0
+    g_y = g_uv = None
+    g360_cache = None
+    dy_seam_ema = None
+    duv_seam_ema = None
+    normal_eof = False
+    use_half_proj_180 = (eye_size >= 1024 and eye_size % 2 == 0)
+
+    try:
+        with torch.no_grad():
+            while not stop_event.is_set():
+                try:
+                    item = q_in.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    normal_eof = True
+                    break
+                b_left, b_right = item
+                in_slot = idx & 1
+                if use_cuda and in_events[in_slot] is not None:
+                    in_events[in_slot].synchronize()
+                raw_cpu_nps[in_slot][0] = np.frombuffer(b_left, dtype=np.uint8)
+                raw_cpu_nps[in_slot][1] = np.frombuffer(b_right, dtype=np.uint8)
+                raw_gpu = raw_cpu_slots[in_slot].to(device, non_blocking=use_cuda)
+                if use_cuda:
+                    ev_in = torch.cuda.Event()
+                    ev_in.record()
+                    in_events[in_slot] = ev_in
+
+                y = raw_gpu[:, :y_size].view(2, 1, src_h, src_w).float()
+                uv = raw_gpu[:, y_size:].view(2, 2, src_h // 2, src_w // 2).float() - 128.0
+
+                if is_360:
+                    if mode != "none" or rs_rotvecs is not None or g360_cache is None:
+                        Rm = stab_mats[min(idx, len(stab_mats) - 1)]
+                        Rm_gpu = torch.from_numpy(Rm).to(device)
+                        rs_gpu = None
+                        if rs_rotvecs is not None:
+                            rs_gpu = torch.from_numpy(rs_rotvecs[min(idx, len(rs_rotvecs) - 1)]).to(device)
+                        g_y_b, v_y_b, g_uv_b, th_uv_b, v_uv_b, vs_uv_b = project_fisheye_360_batched_pair(
+                            dirs_uv, cam_params, src_w, src_h, Rm_gpu, rs_gpu, inv_dist=inv_dist_360
+                        )
+                        v0_y, v1_y = v_y_b[0:1], v_y_b[1:2]
+                        th0_uv, th1_uv = th_uv_b[0:1], th_uv_b[1:2]
+                        v0_uv, v1_uv = v_uv_b[0:1], v_uv_b[1:2]
+                        vs0_uv, vs1_uv = vs_uv_b[0:1], vs_uv_b[1:2]
+                        m0_y = m0_uv = m1_y = m1_uv = None
+                        if raw_masks_360[0] is not None:
+                            m0_uv = F.grid_sample(raw_masks_360[0], g_uv_b[0:1], mode="bilinear", padding_mode="zeros", align_corners=False)
+                            m0_y = F.interpolate(m0_uv, scale_factor=2, mode="bilinear", align_corners=False).to(pix_dtype)
+                        if raw_masks_360[1] is not None:
+                            m1_uv = F.grid_sample(raw_masks_360[1], g_uv_b[1:2], mode="bilinear", padding_mode="zeros", align_corners=False)
+                            m1_y = F.interpolate(m1_uv, scale_factor=2, mode="bilinear", align_corners=False).to(pix_dtype)
+                        w0_uv, w1_uv, valid_uv = compute_360_blend_weights(
+                            th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
+                            feather_deg=(5.0 if seam_align else 12.0), mask0=m0_uv, mask1=m1_uv,
+                        )
+                        valid_y = v0_y | v1_y
+                        w0_y = F.interpolate(w0_uv, scale_factor=2, mode="bilinear", align_corners=False).to(pix_dtype)
+                        w1_y = F.interpolate(w1_uv, scale_factor=2, mode="bilinear", align_corners=False).to(pix_dtype)
+                        w0_uv = w0_uv.to(pix_dtype)
+                        w1_uv = w1_uv.to(pix_dtype)
+                        m0_uv_f32 = m0_uv
+                        m1_uv_f32 = m1_uv
+                        if m0_uv is not None:
+                            m0_uv = m0_uv.to(pix_dtype)
+                        if m1_uv is not None:
+                            m1_uv = m1_uv.to(pix_dtype)
+                        ov_uv = v0_uv & v1_uv & (m0_uv_f32 < 0.1 if m0_uv_f32 is not None else True) & (m1_uv_f32 < 0.1 if m1_uv_f32 is not None else True)
+                        ov_uv_f = ov_uv.to(pix_dtype)
+                        ov_cnt = ov_uv.float().sum()
+                        g360_cache = (g_y_b, g_uv_b, w0_y, w1_y, valid_y, v0_y, v1_y, m0_y, m1_y, w0_uv, w1_uv, valid_uv, m0_uv, m1_uv, m0_uv_f32, m1_uv_f32, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv, ov_uv_f, ov_cnt)
+                    else:
+                        g_y_b, g_uv_b, w0_y, w1_y, valid_y, v0_y, v1_y, m0_y, m1_y, w0_uv, w1_uv, valid_uv, m0_uv, m1_uv, m0_uv_f32, m1_uv_f32, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv, ov_uv_f, ov_cnt = g360_cache
+
+                    ey = F.grid_sample(y, g_y_b, mode="bicubic", padding_mode="zeros", align_corners=False).to(pix_dtype)
+                    y0, y1 = ey[0:1], ey[1:2]
+
+                    uv_mode = "bicubic" if sharpen > 0.0 else "bilinear"
+                    euv = F.grid_sample(uv, g_uv_b, mode=uv_mode, padding_mode="zeros", align_corners=False)
+                    if uv_mode == "bicubic":
+                        euv = euv.clamp(-128.0, 127.0)
+                    euv = (euv + 128.0).to(pix_dtype)
+                    uv0, uv1 = euv[0:1], euv[1:2]
+
+                    # GPU-sync nelkuli varrat fenyero/WB illesztes (2x lefelezett Y-n -> 4x gyorsabb, 0 .any())
+                    y0_s = F.avg_pool2d(y0, 2, stride=2)
+                    y1_s = F.avg_pool2d(y1, 2, stride=2)
+                    dy_cur = (((y0_s - y1_s) * ov_uv_f).float().sum() / ov_cnt.float().clamp(min=1.0)).clamp(-25.0, 25.0)
+                    if dy_seam_ema is None:
+                        dy_seam_ema = torch.where(ov_cnt > 0.5, dy_cur, torch.zeros_like(dy_cur))
+                    else:
+                        dy_seam_ema = torch.where(ov_cnt > 0.5, 0.90 * dy_seam_ema + 0.10 * dy_cur, dy_seam_ema)
+                    y0 = y0 - (0.5 * dy_seam_ema).to(pix_dtype)
+                    y1 = y1 + (0.5 * dy_seam_ema).to(pix_dtype)
+
+                    duv_cur = (((uv0 - uv1) * ov_uv_f).float().sum(dim=(2, 3), keepdim=True) / ov_cnt.float().clamp(min=1.0)).clamp(-15.0, 15.0)
+                    if duv_seam_ema is None:
+                        duv_seam_ema = torch.where(ov_cnt > 0.5, duv_cur, torch.zeros_like(duv_cur))
+                    else:
+                        duv_seam_ema = torch.where(ov_cnt > 0.5, 0.90 * duv_seam_ema + 0.10 * duv_cur, duv_seam_ema)
+                    uv0 = uv0 - (0.5 * duv_seam_ema).to(pix_dtype)
+                    uv1 = uv1 + (0.5 * duv_seam_ema).to(pix_dtype)
+
+                    m0_y_eff, m1_y_eff = m0_y, m1_y
+                    m0_uv_eff, m1_uv_eff = m0_uv, m1_uv
+                    if seam_align and base_grids_360 is not None:
+                        (
+                            y0_w, y1_w, uv0_w, uv1_w,
+                            w0_y_l, w1_y_l, w0_uv_l, w1_uv_l, valid_uv,
+                            m0_y_w, m1_y_w, m0_uv_w, m1_uv_w,
+                        ) = align_360_seam_local(
+                            y0, y1, uv0, uv1, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
+                            base_grids_360, m0_uv=m0_uv_f32, m1_uv=m1_uv_f32, feather_deg=5.0,
+                        )
+                        y0, y1 = y0_w.to(pix_dtype), y1_w.to(pix_dtype)
+                        uv0, uv1 = uv0_w.to(pix_dtype), uv1_w.to(pix_dtype)
+                        w0_y, w1_y = w0_y_l.to(pix_dtype), w1_y_l.to(pix_dtype)
+                        w0_uv, w1_uv = w0_uv_l.to(pix_dtype), w1_uv_l.to(pix_dtype)
+                        if m0_y_w is not None:
+                            m0_y_eff = m0_y_w.to(pix_dtype)
+                            m0_uv_eff = m0_uv_w.to(pix_dtype)
+                        if m1_y_w is not None:
+                            m1_y_eff = m1_y_w.to(pix_dtype)
+                            m1_uv_eff = m1_uv_w.to(pix_dtype)
+
+                    if repair_strength > 0.0:
+                        if m0_y_eff is not None:
+                            y0, uv0 = dehaze_360_lens(y0, uv0, m0_y_eff, m0_uv_eff, v0_y, strength=mask_strengths_360[0] * repair_strength)
+                        if m1_y_eff is not None:
+                            y1, uv1 = dehaze_360_lens(y1, uv1, m1_y_eff, m1_uv_eff, v1_y, strength=mask_strengths_360[1] * repair_strength)
+
+                    out_y = w0_y * y0 + w1_y * y1
+                    out_uv = w0_uv * uv0 + w1_uv * uv1
+
+                    if temporal_states is not None:
+                        m_rems = [
+                            (m0_y_eff * w0_y).clamp(0.0, 1.0) if m0_y_eff is not None else None,
+                            (m1_y_eff * w1_y).clamp(0.0, 1.0) if m1_y_eff is not None else None,
+                        ]
+                        apply_360_temporal_repair(out_y, out_uv, m_rems, idx, temporal_states, repair_strength=repair_strength)
+
+                    if denoise > 0.0:
+                        out_y = bilateral_denoise(out_y, valid_y, denoise, is_chroma=False)
+                        out_uv = bilateral_denoise(out_uv, valid_uv, denoise, is_chroma=True)
+                    if sharpen > 0.0:
+                        out_y = cas_sharpen_luma(out_y, valid_y, sharpen)
+
+                    sbs_y = out_y[0, 0]
+                    sbs_u = out_uv[0, 0]
+                    sbs_v = out_uv[0, 1]
+                else:
+                    if mode != "none" or rs_rotvecs is not None or g_y is None:
+                        Rm = stab_mats[min(idx, len(stab_mats) - 1)]
+                        Rm_gpu = torch.from_numpy(Rm).to(device)
+                        rs_gpu = None
+                        if rs_rotvecs is not None:
+                            rs_gpu = torch.from_numpy(rs_rotvecs[min(idx, len(rs_rotvecs) - 1)]).to(device)
+                        if use_half_proj_180:
+                            g_y, g_uv = project_fisheye_180_batched_pair(dirs_uv, cam_params, src_w, src_h, Rm_gpu, rs_gpu)
+                        else:
+                            g_y = project_fisheye_grids_batched(dirs_y, cam_params, src_w, src_h, Rm_gpu, rs_gpu)
+                            g_uv = project_fisheye_grids_batched(dirs_uv, cam_params, src_w, src_h, Rm_gpu, rs_gpu)
+
+                    ey = F.grid_sample(y, g_y, mode="bicubic", padding_mode="zeros", align_corners=False).to(pix_dtype)
+                    valid_y = (g_y[..., 0] > -1.5).unsqueeze(1) if (denoise > 0.0 or sharpen > 0.0) else None
+                    if denoise > 0.0:
+                        ey = bilateral_denoise(ey, valid_y, denoise, is_chroma=False)
+                    uv_mode = "bicubic" if sharpen > 0.0 else "bilinear"
+                    euv = F.grid_sample(uv, g_uv, mode=uv_mode, padding_mode="zeros", align_corners=False)
+                    if uv_mode == "bicubic":
+                        euv = euv.clamp(-128.0, 127.0)
+                    euv = (euv + 128.0).to(pix_dtype)
+                    if denoise > 0.0:
+                        valid_uv = (g_uv[..., 0] > -1.5).unsqueeze(1)
+                        euv = bilateral_denoise(euv, valid_uv, denoise, is_chroma=True)
+                    if repair_states is not None:
+                        ey_f = ey.float()
+                        euv_f = euv.float()
+                        apply_frame_repair_4p(ey_f, euv_f, g_y, idx, repair_states, strength_mult=repair_strength)
+                        ey = ey_f.to(pix_dtype)
+                        euv = euv_f.to(pix_dtype)
+                    if sharpen > 0.0:
+                        ey = cas_sharpen_luma(ey, valid_y, sharpen)
+
+                    sbs_y = torch.cat([ey[0, 0], ey[1, 0]], dim=1)
+                    sbs_u = torch.cat([euv[0, 0], euv[1, 0]], dim=1)
+                    sbs_v = torch.cat([euv[0, 1], euv[1, 1]], dim=1)
+                if in_pix_fmt == "p010le":
+                    # Pontos 8->10 bit skala (*4.0 -> neutralis chroma 128.0 * 4 = 512; FP16-ban 1023 pontos!)
+                    y10 = (torch.round(sbs_y.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
+                    u10 = (torch.round(sbs_u.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
+                    v10 = (torch.round(sbs_v.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
+                    uv10 = torch.stack([u10, v10], dim=-1)
+                    out_gpu = torch.cat([y10.reshape(-1), uv10.reshape(-1)])
+                elif in_pix_fmt == "yuv420p10le":
+                    y10 = torch.round(sbs_y.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.uint16)
+                    u10 = torch.round(sbs_u.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.uint16)
+                    v10 = torch.round(sbs_v.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.uint16)
+                    out_gpu = torch.cat([y10.reshape(-1), u10.reshape(-1), v10.reshape(-1)])
+                else:
+                    y8 = sbs_y.clamp_(0.0, 255.0).to(torch.uint8)
+                    u8 = sbs_u.clamp_(0.0, 255.0).to(torch.uint8)
+                    v8 = sbs_v.clamp_(0.0, 255.0).to(torch.uint8)
+                    out_gpu = torch.cat([y8.reshape(-1), u8.reshape(-1), v8.reshape(-1)])
+
+                if use_cuda:
+                    ev_comp = torch.cuda.Event()
+                    ev_comp.record()
+                    slot = None
+                    while not stop_event.is_set():
+                        try:
+                            slot = q_free.get(timeout=0.5)
+                            break
+                        except queue.Empty:
+                            continue
+                    if slot is None:
+                        break
+                    with torch.cuda.stream(copy_stream):
+                        copy_stream.wait_event(ev_comp)
+                        out_gpu.record_stream(copy_stream)
+                        out_slots[slot].copy_(out_gpu, non_blocking=True)
+                        ev_copy = torch.cuda.Event()
+                        ev_copy.record(copy_stream)
+                    if not _put_with_stop(q_out, (slot, ev_copy), stop_event):
+                        q_free.put(slot)
+                        break
+                else:
+                    out_np = out_gpu.cpu().numpy()
+                    if not _put_with_stop(q_out, out_np, stop_event):
+                        break
+
+                idx += 1
+                if idx % 30 == 0:
+                    print(f"Renderelve: {idx}/{nb_frames} kepkocka")
+
+        if normal_eof and not stop_event.is_set():
+            _put_with_stop(q_out, None, stop_event)
+    finally:
+        if not normal_eof or err_box:
+            stop_event.set()
+        t_write.join(timeout=120.0)
+        try:
+            if not t_write.is_alive():
+                enc.stdin.close()
+        except OSError:
+            pass
+        if stop_event.is_set() and not normal_eof:
+            for p in (dec_left, dec_right, enc):
+                if p.poll() is None:
+                    p.terminate()
+            try:
+                enc.stdin.close()
+            except OSError:
+                pass
+        t_read.join(timeout=10.0)
+        rc_l = dec_left.wait()
+        rc_r = dec_right.wait()
+        rc_e = enc.wait()
+
+    if err_box:
+        raise RuntimeError("; ".join(err_box))
+    if rc_l != 0 or rc_r != 0 or rc_e != 0:
+        raise RuntimeError(f"FFmpeg hiba (dec_left={rc_l}, dec_right={rc_r}, enc={rc_e})")
+
+    stereo_mode = "mono" if is_360 else "left-right"
+    apply_spatial_metadata(out_path, stereo_mode)
+    print(f"Kesz: {out_path} ({idx} kepkocka)")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("input", help="Nyers Vuze XR mp4 fajl")
+    ap.add_argument("-o", "--output", default=None, help="Kimeneti H.265 mp4")
+    ap.add_argument("--stab", choices=["none", "shake", "horizon", "both"], default="both", help="Stabilizacio mod")
+    ap.add_argument("--eye", type=int, default=2880, help="Egy szem felbontasa (2880 -> 5760x2880)")
+    ap.add_argument("--cq", type=int, default=17, help="NVENC/x265 minoseg (kisebb = jobb)")
+    ap.add_argument("--smooth", type=float, default=0.8, help="Gauss simitas erossege masodpercben (pl. 0.5-1.5)")
+    ap.add_argument("--imu-map", default="-y,x,z", help="IMU -> kamera tengely lekepezes")
+    ap.add_argument("--sync-ms", type=float, default=None, help="IMU idobeli eltolas ms-ban (alapertelmezett: auto dinamikus bmdt zarido + optikai T_base)")
+    ap.add_argument("--gyro-scale", type=float, default=1.0, help="Finomhangolo giro szorzo (deg/s->rad/s mar automatikus)")
+    ap.add_argument("--kp", type=float, default=None, help="Mahony gravitacios aranyos visszacsatolas (alapertelmezett: auto; mozgo=0.05, nyugodt=0.15)")
+    ap.add_argument("--ki", type=float, default=None, help="Mahony giro bias integralo erosseg (alapertelmezett: auto; mozgo=0.01, nyugodt=0.02)")
+    ap.add_argument("--swap-eyes", action="store_true", help="Bal/jobb kimeneti szemek felcserelese")
+    ap.add_argument("--all-audio", action="store_true", help="Osszes hangsav atmasolasa (ne csak az elso)")
+    ap.add_argument("--8bit", dest="bit8", action="store_true", help="Regi 8-bites yuv420p kimenet (alapertelmezett: 10-bit HEVC Main10)")
+    ap.add_argument("--sharpen", nargs="?", const=0.35, default=None, type=float, help="GPU CAS elesites zajkuszobbel (alapertelmezett: auto; 0=ki, vagy 0.0-1.0)")
+    ap.add_argument("--denoise", nargs="?", const=0.35, default=None, type=float, help="GPU elvedo bilateralis zajszures (alapertelmezett: auto; 0=ki, vagy 0.0-1.0)")
+    ap.add_argument("--rs-ms", nargs="?", const=15.0, default=15.0, type=float, help="Rolling shutter kompenzacio kiolvasasi ideje ms-ban (alap: 15.0; 0=ki)")
+    ap.add_argument("--lens-repair", default="auto", help="Lencsehiba javitas: auto (szeriaszam alapjan), off, vagy profil JSON")
+    ap.add_argument("--repair-strength", type=float, default=1.0, help="Lencsehiba javitas erosseg szorzo (alap: 1.0)")
+    ap.add_argument("--repair-stride", type=int, default=2, help="Pass 1 kovetes lepeskoze (1=minden frame, 2=gyorsabb)")
+    ap.add_argument("--no-seam-align", action="store_true", help="360 mod: automata 4-DOF es lokalis vizszintes varrat-igazitas kikapcsolasa")
+    ap.add_argument("--no-temporal-repair", action="store_true", help="360 mod: idobeli (temporalis) lencsefolt-potlas kikapcsolasa")
+    ap.add_argument("--northlock", type=int, choices=[0, 1], default=1, help="360 mod: iranytartas / World Lock (1=be [alap], 0=ki / koveto svenk)")
+    ap.add_argument("--tag-only", choices=["mono", "left-right"], default=None, help="Csak VLC-kompatibilis spatial metadata beleirasa (rendereles nelkul)")
+    args = ap.parse_args()
+    if args.tag_only:
+        apply_spatial_metadata(args.input, args.tag_only)
+        raise SystemExit(0)
+    if args.output:
+        out = args.output
+    else:
+        try:
+            _scfg = extract_vuze_atoms(args.input).get("scfg", b"180").decode("ascii", errors="ignore").strip()
+        except Exception:
+            _scfg = "180"
+        suffix = "_360_hevc.mp4" if _scfg == "360" else "_180_SBS_hevc.mp4"
+        out = os.path.splitext(args.input)[0] + suffix
+    render_vuze(
+        args.input,
+        out,
+        mode=args.stab,
+        eye_size=args.eye,
+        cq=args.cq,
+        smooth_sec=args.smooth,
+        imu_map=args.imu_map,
+        sync_ms=args.sync_ms,
+        gyro_scale=args.gyro_scale,
+        kp=args.kp,
+        ki=args.ki,
+        swap_eyes=args.swap_eyes,
+        all_audio=args.all_audio,
+        bit10=not args.bit8,
+        sharpen=args.sharpen,
+        denoise=args.denoise,
+        rs_ms=args.rs_ms,
+        lens_repair=args.lens_repair,
+        repair_strength=args.repair_strength,
+        repair_stride=args.repair_stride,
+        seam_align=not args.no_seam_align,
+        northlock=args.northlock,
+        temporal_repair=not args.no_temporal_repair,
+    )

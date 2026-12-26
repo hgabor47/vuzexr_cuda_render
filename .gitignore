@@ -1,0 +1,6 @@
+save
+*.mp4
+*.jpg
+.venv
+*.TH*
+.lancedb

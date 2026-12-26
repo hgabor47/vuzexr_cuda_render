@@ -5,9 +5,11 @@ import glob
 import json
 import math
 import time
+import queue
 import shutil
 import struct
 import argparse
+import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
@@ -131,10 +133,15 @@ def read_jpg_metadata(jpg_path):
     cmd = [
         exiftool, "-j", "-n",
         "-XMP-app:Slno",
+        "-XMP-app:Scfg",
         "-XMP-exifEX:SerialNumber",
+        "-XMP-exifEX:PhotographicSensitivity",
+        "-ISO",
         "-XMP-app:Cali",
         "-XMP-GPano:PosePitchDegrees",
         "-XMP-GPano:PoseRollDegrees",
+        "-XMP-GPano:FullPanoWidthPixels",
+        "-XMP-GPano:CroppedAreaImageWidthPixels",
         "-ImageWidth", "-ImageHeight",
         jpg_path,
     ]
@@ -204,6 +211,7 @@ def grad_mag(g):
 def zncc_block_match(ref_g, src_g, x_off, y_off, dx_min, dx_max, dy_min, dy_max, win=15):
     """
     Search shift (dx, dy) so src[y_off + y + dy, x_off + x + dx] matches ref[y, x].
+    Uses dy-row-batched zero-copy unfold over all valid dx shifts.
     Returns (dx_map, dy_map, best_corr) of shape [1, 1, Hr, Wr].
     """
     _, _, Hr, Wr = ref_g.shape
@@ -223,24 +231,27 @@ def zncc_block_match(ref_g, src_g, x_off, y_off, dx_min, dx_max, dy_min, dy_max,
     best_dx = torch.zeros_like(best_corr)
     best_dy = torch.zeros_like(best_corr)
 
-    for dy in range(dy_min, dy_max + 1):
+    dy_vals = [dy for dy in range(dy_min, dy_max + 1) if 0 <= y_off + dy and y_off + dy + Hr <= Hs]
+    dx_vals = [dx for dx in range(dx_min, dx_max + 1) if 0 <= x_off + dx and x_off + dx + Wr <= Ws]
+    if not dy_vals or not dx_vals:
+        return best_dx, best_dy, best_corr
+
+    dx_lo, dx_hi = dx_vals[0], dx_vals[-1]
+    sx0, sx1 = x_off + dx_lo, x_off + dx_hi + Wr
+    dx_t = torch.arange(dx_lo, dx_hi + 1, device=ref_g.device, dtype=torch.float32)
+
+    for dy in dy_vals:
         sy0 = y_off + dy
         sy1 = sy0 + Hr
-        if sy0 < 0 or sy1 > Hs:
-            continue
-        for dx in range(dx_min, dx_max + 1):
-            sx0 = x_off + dx
-            sx1 = sx0 + Wr
-            if sx0 < 0 or sx1 > Ws:
-                continue
-            sc = src_g[:, :, sy0:sy1, sx0:sx1]
-            scm = sm[:, :, sy0:sy1, sx0:sx1]
-            scs = s_std[:, :, sy0:sy1, sx0:sx1]
-            corr = (bm(ref_g * sc) - rm * scm) / (r_std * scs + 1e-6)
-            better = corr > best_corr
-            best_corr = torch.where(better, corr, best_corr)
-            best_dx = torch.where(better, float(dx), best_dx)
-            best_dy = torch.where(better, float(dy), best_dy)
+        sc_b = src_g[:, :, sy0:sy1, sx0:sx1].unfold(3, Wr, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+        scm_b = sm[:, :, sy0:sy1, sx0:sx1].unfold(3, Wr, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+        scs_b = s_std[:, :, sy0:sy1, sx0:sx1].unfold(3, Wr, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+        corr_b = (bm(ref_g * sc_b) - rm * scm_b) / (r_std * scs_b + 1e-6)
+        row_c, row_ix = corr_b.max(dim=0, keepdim=True)
+        better = row_c > best_corr
+        best_corr = torch.where(better, row_c, best_corr)
+        best_dx = torch.where(better, dx_t[row_ix], best_dx)
+        best_dy = torch.where(better, float(dy), best_dy)
 
     return best_dx, best_dy, best_corr
 
@@ -326,13 +337,19 @@ def fit_planar_disparity_4p(
     dx_h0 = dx0_px / f_scale
     dy_h0 = dy0_px / f_scale
 
-    yy, xx = torch.meshgrid(
-        torch.arange(Hh, device=roi_dmg_y.device, dtype=torch.float32),
-        torch.arange(Wh, device=roi_dmg_y.device, dtype=torch.float32),
-        indexing="ij",
+    dev = roi_dmg_y.device
+    sr_x = 5 if f_scale == 2 else 4
+    sr_y = 3
+    Hp, Wp = Hh + 2 * sr_y, Wh + 2 * sr_x
+    yy_p = torch.arange(Hp, device=dev, dtype=torch.float32) - float(sr_y)
+    xx_p = torch.arange(Wp, device=dev, dtype=torch.float32) - float(sr_x)
+    y_grid, x_grid = torch.meshgrid(yy_p, xx_p, indexing="ij")
+    gx_p = 2.0 * (((x_off / f_scale) + dx_h0 + x_grid + 0.5) / Ws_h) - 1.0
+    gy_p = 2.0 * (((y_off / f_scale) + dy_h0 + y_grid + 0.5) / Hs_h) - 1.0
+    s_pad = F.grid_sample(
+        s_h, torch.stack([gx_p, gy_p], dim=-1).unsqueeze(0),
+        mode="bilinear", padding_mode="border", align_corners=False,
     )
-    base_sx = (x_off / f_scale) + xx + dx_h0
-    base_sy = (y_off / f_scale) + yy + dy_h0
 
     win_h = 15 if min(Hh, Wh) >= 120 else 9
     pad_h = win_h // 2
@@ -342,92 +359,90 @@ def fit_planar_disparity_4p(
 
     rm_h = bm_h(r_h)
     r_std_h = torch.sqrt((bm_h(r_h * r_h) - rm_h * rm_h).clamp(min=1e-6))
-    best_c_h = torch.full((1, 1, Hh, Wh), -2.0, device=roi_dmg_y.device)
+    best_c_h = torch.full((1, 1, Hh, Wh), -2.0, device=dev)
     best_ddx = torch.zeros_like(best_c_h)
     best_ddy = torch.zeros_like(best_c_h)
+    ddx_t = torch.arange(-sr_x, sr_x + 1, device=dev, dtype=torch.float32)
 
-    sr_x = 5 if f_scale == 2 else 4
-    sr_y = 3
-    for ddy in range(-sr_y, sr_y + 1):
-        for ddx in range(-sr_x, sr_x + 1):
-            gx = 2.0 * ((base_sx + ddx + 0.5) / Ws_h) - 1.0
-            gy = 2.0 * ((base_sy + ddy + 0.5) / Hs_h) - 1.0
-            grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
-            sc = F.grid_sample(s_h, grid, mode="bilinear", padding_mode="border", align_corners=False)
-            scm = bm_h(sc)
-            scs = torch.sqrt((bm_h(sc * sc) - scm * scm).clamp(min=1e-6))
-            corr = (bm_h(r_h * sc) - rm_h * scm) / (r_std_h * scs + 1e-6)
-            better = corr > best_c_h
-            best_c_h = torch.where(better, corr, best_c_h)
-            best_ddx = torch.where(better, float(ddx), best_ddx)
-            best_ddy = torch.where(better, float(ddy), best_ddy)
+    for i_dy, ddy in enumerate(range(-sr_y, sr_y + 1)):
+        sc_b = s_pad[:, :, i_dy:i_dy + Hh, :].unfold(3, Wh, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+        scm_b = bm_h(sc_b)
+        scs_b = torch.sqrt((bm_h(sc_b * sc_b) - scm_b * scm_b).clamp(min=1e-6))
+        corr_b = (bm_h(r_h * sc_b) - rm_h * scm_b) / (r_std_h * scs_b + 1e-6)
+        row_c, row_ix = corr_b.max(dim=0, keepdim=True)
+        better = row_c > best_c_h
+        best_c_h = torch.where(better, row_c, best_c_h)
+        best_ddx = torch.where(better, ddx_t[row_ix], best_ddx)
+        best_ddy = torch.where(better, float(ddy), best_ddy)
 
-    dx_full_h = (dx_h0 + best_ddx)[0, 0].cpu().numpy().astype(np.float64) * f_scale
-    dy_full_h = (dy_h0 + best_ddy)[0, 0].cpu().numpy().astype(np.float64) * f_scale
-    corr_np = best_c_h[0, 0].cpu().numpy().astype(np.float64)
-    std_np = r_std_h[0, 0].cpu().numpy().astype(np.float64)
-    m_np = m_h[0, 0].cpu().numpy().astype(np.float64)
+    dx_full_h = (dx_h0 + best_ddx)[0, 0].to(torch.float64) * f_scale
+    dy_full_h = (dy_h0 + best_ddy)[0, 0].to(torch.float64) * f_scale
+    corr_t = best_c_h[0, 0].to(torch.float64)
+    std_t = r_std_h[0, 0].to(torch.float64)
+    m_t = m_h[0, 0].to(torch.float64)
 
     w_base = (
-        ((1.0 - np.clip(m_np, 0.0, 1.0)) ** 3)
-        * (np.clip((corr_np - 0.62) / 0.28, 0.0, 1.0) ** 2)
-        * (np.clip((std_np - 3.5) / 10.0, 0.0, 1.0) ** 2)
-        * (m_np < 0.12).astype(np.float64)
+        ((1.0 - m_t.clamp(0.0, 1.0)) ** 3)
+        * (((corr_t - 0.62) / 0.28).clamp(0.0, 1.0) ** 2)
+        * (((std_t - 3.5) / 10.0).clamp(0.0, 1.0) ** 2)
+        * (m_t < 0.12).to(torch.float64)
     )
-    ring_mask = m_np < 0.10
-    ring_corr = float(corr_np[ring_mask].mean()) if ring_mask.any() else 0.0
+    ring_mask = m_t < 0.10
+    ring_corr = float(corr_t[ring_mask].mean().item()) if bool(ring_mask.any().item()) else 0.0
 
     sel = w_base > 0.02
-    if int(sel.sum()) < 20:
+    if int(sel.sum().item()) < 20:
         return dx0_px, 0.0, 0.0, dy0_px, ring_corr
 
-    ys_n = (np.arange(Hh, dtype=np.float64) + 0.5) / Hh * 2.0 - 1.0
-    xs_n = (np.arange(Wh, dtype=np.float64) + 0.5) / Wh * 2.0 - 1.0
-    yng, xng = np.meshgrid(ys_n, xs_n, indexing="ij")
+    ys_n = (torch.arange(Hh, device=dev, dtype=torch.float64) + 0.5) / Hh * 2.0 - 1.0
+    xs_n = (torch.arange(Wh, device=dev, dtype=torch.float64) + 0.5) / Wh * 2.0 - 1.0
+    yng, xng = torch.meshgrid(ys_n, xs_n, indexing="ij")
 
     xv, yv = xng[sel], yng[sel]
     dxv, dyv, wv = dx_full_h[sel], dy_full_h[sel], w_base[sel]
 
-    # 3-iteration Huber IRLS for constant dy = d0
+    # 3-iteration Huber IRLS for constant dy = d0 (on GPU in float64)
     delta_y = max(0.75, 1.5 * scale_f)
-    d0 = float(np.median(dyv))
+    d0 = torch.median(dyv)
     for _ in range(3):
-        res = np.abs(dyv - d0)
-        h_w = np.where(res <= delta_y, 1.0, delta_y / np.maximum(res, 1e-6))
+        res = (dyv - d0).abs()
+        h_w = torch.where(res <= delta_y, torch.ones_like(res), delta_y / res.clamp(min=1e-6))
         ww = wv * h_w
-        d0 = float(np.sum(ww * dyv) / (np.sum(ww) + 1e-12))
+        d0 = (ww * dyv).sum() / (ww.sum() + 1e-12)
 
-    inl = np.abs(dyv - d0) <= max(2.0, 4.0 * scale_f)
-    if int(inl.sum()) >= 20:
+    inl = (dyv - d0).abs() <= max(2.0, 4.0 * scale_f)
+    if int(inl.sum().item()) >= 20:
         xv, yv, dxv, wv = xv[inl], yv[inl], dxv[inl], wv[inl]
 
     # 3-iteration Huber IRLS for dx(xn, yn) = a + b*xn + c*yn with ridge reg on slopes
     delta_x = max(1.0, 2.5 * scale_f)
-    X = np.column_stack([np.ones_like(xv), xv, yv])
-    a, b, c = float(np.median(dxv)), 0.0, 0.0
+    X = torch.stack([torch.ones_like(xv), xv, yv], dim=1)
+    a = torch.median(dxv)
+    b = torch.zeros((), device=dev, dtype=torch.float64)
+    c = torch.zeros((), device=dev, dtype=torch.float64)
     for _ in range(3):
-        res = np.abs(dxv - (a + b * xv + c * yv))
-        h_w = np.where(res <= delta_x, 1.0, delta_x / np.maximum(res, 1e-6))
+        res = (dxv - (a + b * xv + c * yv)).abs()
+        h_w = torch.where(res <= delta_x, torch.ones_like(res), delta_x / res.clamp(min=1e-6))
         ww = wv * h_w
-        w_sum = float(np.sum(ww))
-        if w_sum < 1e-6:
+        w_sum = ww.sum()
+        if float(w_sum.item()) < 1e-6:
             break
-        XtW = (X * ww[:, None]).T
+        XtW = (X * ww.unsqueeze(1)).T
         A = XtW @ X
         reg = slope_reg * w_sum
-        A[1, 1] += reg
-        A[2, 2] += reg
+        A[1, 1] = A[1, 1] + reg
+        A[2, 2] = A[2, 2] + reg
         try:
-            sol = np.linalg.solve(A, XtW @ dxv)
-            a, b, c = float(sol[0]), float(sol[1]), float(sol[2])
-        except np.linalg.LinAlgError:
+            sol = torch.linalg.solve(A, XtW @ dxv)
+            a, b, c = sol[0], sol[1], sol[2]
+        except RuntimeError:
             break
 
     b_lim = 30.0 * scale_f
     c_lim = 20.0 * scale_f
-    b = max(-b_lim, min(b_lim, b))
-    c = max(-c_lim, min(c_lim, c))
-    return a, b, c, d0, ring_corr
+    b_val = max(-b_lim, min(b_lim, float(b.item())))
+    c_val = max(-c_lim, min(c_lim, float(c.item())))
+    return float(a.item()), b_val, c_val, float(d0.item()), ring_corr
 
 
 def eval_planar_disparity(a, b, c, d0, Hr, Wr, device):
@@ -573,6 +588,54 @@ def project_sensor_mask_to_equirect(sensor_mask_t, eye_w, eye_h, cam_cfg, R_pose
     oob = torch.tensor(-2.0, device=device)
     grid = torch.stack([torch.where(valid, gx, oob), torch.where(valid, gy, oob)], dim=-1).unsqueeze(0)
     return F.grid_sample(sensor_mask_t, grid, mode="bilinear", padding_mode="zeros", align_corners=False)[0, 0]
+
+
+def project_sensor_mask_to_equirect_360(sensor_mask_t, out_w, out_h, cam_cfg, device=None):
+    """Project full uncropped sensor mask into full 360 equirectangular [out_h, out_w] (un-leveled)."""
+    if device is None:
+        device = sensor_mask_t.device
+    _, _, sh, sw = sensor_mask_t.shape
+    u = (torch.arange(out_w, device=device, dtype=torch.float32) + 0.5) / out_w
+    v = (torch.arange(out_h, device=device, dtype=torch.float32) + 0.5) / out_h
+    vv, uu = torch.meshgrid(v, u, indexing="ij")
+    lon = (uu - 0.5) * (2.0 * math.pi)
+    lat = (0.5 - vv) * math.pi
+    d_eq = torch.stack([torch.cos(lat) * torch.sin(lon), -torch.sin(lat), torch.cos(lat) * torch.cos(lon)], dim=-1)
+    R_cam = np.array(cam_cfg["R"]["data"], dtype=np.float32).reshape(3, 3)
+    d = torch.matmul(d_eq, torch.tensor(R_cam.T, dtype=torch.float32, device=device))
+
+    x, y, z = d[..., 0], d[..., 1], d[..., 2]
+    r_xy = torch.sqrt(x * x + y * y + 1e-12)
+    th = torch.atan2(r_xy, z)
+    k0, k1, k2, k3, k4 = [float(cam_cfg[f"DistortionCoeffs_{i}"]) for i in range(5)]
+    r_d = th * (k0 + th * (k1 + th * (k2 + th * (k3 + th * k4))))
+    sc = r_d / r_xy
+    K = np.array(cam_cfg["K"]["data"], dtype=np.float64).reshape(3, 3)
+    us = float(K[0, 0]) * x * sc + float(K[0, 2])
+    vs = float(K[1, 1]) * y * sc + float(K[1, 2])
+    gx = 2.0 * ((us + 0.5) / sw) - 1.0
+    gy = 2.0 * ((vs + 0.5) / sh) - 1.0
+    valid = (th <= math.radians(float(cam_cfg.get("Fov_deg", 108.0)))) & (us >= 0) & (us <= sw - 1) & (vs >= 0) & (vs <= sh - 1)
+    oob = torch.tensor(-2.0, device=device)
+    grid = torch.stack([torch.where(valid, gx, oob), torch.where(valid, gy, oob)], dim=-1).unsqueeze(0)
+    return F.grid_sample(sensor_mask_t, grid, mode="bilinear", padding_mode="zeros", align_corners=False)[0, 0]
+
+
+def detect_jpg_is_360(meta, img_w):
+    """Detect whether a Vuze XR stitched JPG is 2D 360 mono (True) or 3D 180 SBS (False)."""
+    scfg = str(meta.get("Scfg") or "").strip()
+    if scfg == "360":
+        return True
+    if scfg == "180":
+        return False
+    full_w = meta.get("FullPanoWidthPixels")
+    if full_w is not None:
+        try:
+            if abs(int(float(full_w)) - int(img_w)) <= 16:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
 
 
 def compute_roi_from_mask(mask_2d, eye_w, eye_h, damaged_eye="right", eye_size_ref=3000):
@@ -772,48 +835,120 @@ def track_video_4p_pass1(
     dec_l = subprocess.Popen(
         ["ffmpeg", "-v", "error"] + hw_dec + [
             "-i", mp4_path, "-map", f"0:v:{left_eye['stream_idx']}",
-            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-",
         ],
         stdout=subprocess.PIPE,
     )
     dec_r = subprocess.Popen(
         ["ffmpeg", "-v", "error"] + hw_dec + [
             "-i", mp4_path, "-map", f"0:v:{right_eye['stream_idx']}",
-            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-",
         ],
         stdout=subprocess.PIPE,
     )
 
-    y_size = src_w * src_h
-    frame_bytes = y_size * 3 // 2
+    frame_bytes = src_w * src_h
     samples = {i: [] for i in range(len(repair_states))}
     sample_indices = []
-    last_bl = last_br = None
-    last_idx = -1
-    idx = 0
+    roi_dirs = []
+    for st in repair_states:
+        rx0, rx1, ry0, ry1 = st["roi_dmg"]
+        lx0, lx1, ly0, ly1 = st["roi_hlth"]
+        roi_dirs.append((
+            dirs_y[ry0:ry1, rx0:rx1].contiguous(),
+            dirs_y[ly0:ly1, lx0:lx1].contiguous(),
+        ))
 
-    try:
-        with torch.no_grad():
-            while True:
+    raw_cpu_slots = [torch.empty((2, frame_bytes), dtype=torch.uint8, pin_memory=use_cuda) for _ in range(2)]
+    raw_cpu_nps = [s.numpy() for s in raw_cpu_slots]
+    in_events = [None, None]
+    q_in = queue.Queue(maxsize=4)
+    stop_event = threading.Event()
+    err_box = []
+    total_box = [0]
+
+    def _put_stop(item):
+        while not stop_event.is_set():
+            try:
+                q_in.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _reader():
+        r_idx = 0
+        last_item = None
+        last_pushed_idx = -1
+        try:
+            while not stop_event.is_set():
                 bl = dec_l.stdout.read(frame_bytes)
                 br = dec_r.stdout.read(frame_bytes)
                 if len(bl) < frame_bytes or len(br) < frame_bytes:
                     break
-                last_bl, last_br, last_idx = bl, br, idx
-                if idx % stride == 0:
-                    _track_one_frame(bl, br, idx, y_size, src_w, src_h, repair_states, dirs_y, cam_params, stab_mats, rs_rotvecs, device, samples)
-                    sample_indices.append(idx)
-                idx += 1
-            if last_idx >= 0 and (not sample_indices or sample_indices[-1] != last_idx):
-                _track_one_frame(last_bl, last_br, last_idx, y_size, src_w, src_h, repair_states, dirs_y, cam_params, stab_mats, rs_rotvecs, device, samples)
-                sample_indices.append(last_idx)
+                last_item = (r_idx, bl, br)
+                if r_idx % stride == 0:
+                    if not _put_stop(last_item):
+                        return
+                    last_pushed_idx = r_idx
+                r_idx += 1
+            total_box[0] = r_idx
+            if last_item is not None and last_item[0] != last_pushed_idx:
+                if not _put_stop(last_item):
+                    return
+            _put_stop(None)
+        except Exception as e:
+            err_box.append(f"Pass 1 olvaso szal hiba: {e}")
+            stop_event.set()
+
+    t_read = threading.Thread(target=_reader, daemon=True)
+    t_read.start()
+    normal_eof = False
+    slot_seq = 0
+
+    try:
+        with torch.no_grad():
+            while not stop_event.is_set():
+                try:
+                    item = q_in.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    normal_eof = True
+                    break
+                f_idx, bl, br = item
+                in_slot = slot_seq & 1
+                if use_cuda and in_events[in_slot] is not None:
+                    in_events[in_slot].synchronize()
+                raw_cpu_nps[in_slot][0] = np.frombuffer(bl, dtype=np.uint8)
+                raw_cpu_nps[in_slot][1] = np.frombuffer(br, dtype=np.uint8)
+                raw_gpu = raw_cpu_slots[in_slot].to(device, non_blocking=use_cuda)
+                if use_cuda:
+                    ev_in = torch.cuda.Event()
+                    ev_in.record()
+                    in_events[in_slot] = ev_in
+                slot_seq += 1
+                eyes_y = (
+                    raw_gpu[0:1].view(1, 1, src_h, src_w).float(),
+                    raw_gpu[1:2].view(1, 1, src_h, src_w).float(),
+                )
+                _track_one_frame_gpu(eyes_y, f_idx, src_w, src_h, repair_states, roi_dirs, cam_params, stab_mats, rs_rotvecs, device, samples)
+                sample_indices.append(f_idx)
     finally:
+        if not normal_eof or err_box:
+            stop_event.set()
+            for p in (dec_l, dec_r):
+                if p.poll() is None:
+                    p.terminate()
+        t_read.join(timeout=10.0)
         rc_l = dec_l.wait()
         rc_r = dec_r.wait()
 
+    if err_box:
+        raise RuntimeError("; ".join(err_box))
     if rc_l != 0 or rc_r != 0:
         raise RuntimeError(f"Pass 1 FFmpeg hiba (dec_left={rc_l}, dec_right={rc_r})")
-    total_frames = max(idx, 1)
+    total_frames = max(total_box[0], 1)
     idx_arr = np.array(sample_indices, dtype=np.float64)
     all_idx = np.arange(total_frames, dtype=np.float64)
 
@@ -831,18 +966,14 @@ def track_video_4p_pass1(
         )
 
 
-def _track_one_frame(bl, br, idx, y_size, src_w, src_h, repair_states, dirs_y, cam_params, stab_mats, rs_rotvecs, device, samples):
-    yl = torch.from_numpy(np.frombuffer(bl[:y_size], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
-    yr = torch.from_numpy(np.frombuffer(br[:y_size], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
-    eyes_y = (yl, yr)
+def _track_one_frame_gpu(eyes_y, idx, src_w, src_h, repair_states, roi_dirs, cam_params, stab_mats, rs_rotvecs, device, samples):
     Rm_gpu = torch.from_numpy(stab_mats[min(idx, len(stab_mats) - 1)]).to(device)
     rs_gpu = torch.from_numpy(rs_rotvecs[min(idx, len(rs_rotvecs) - 1)]).to(device) if rs_rotvecs is not None else None
 
     for i, st in enumerate(repair_states):
-        rx0, rx1, ry0, ry1 = st["roi_dmg"]
-        lx0, lx1, ly0, ly1 = st["roi_hlth"]
-        g_d = _project_single_eye_roi_grid(dirs_y[ry0:ry1, rx0:rx1], cam_params, st["dmg_idx"], src_w, src_h, Rm_gpu, rs_gpu)
-        g_h = _project_single_eye_roi_grid(dirs_y[ly0:ly1, lx0:lx1], cam_params, st["hlth_idx"], src_w, src_h, Rm_gpu, rs_gpu)
+        d_dmg, d_hlth = roi_dirs[i]
+        g_d = _project_single_eye_roi_grid(d_dmg, cam_params, st["dmg_idx"], src_w, src_h, Rm_gpu, rs_gpu)
+        g_h = _project_single_eye_roi_grid(d_hlth, cam_params, st["hlth_idx"], src_w, src_h, Rm_gpu, rs_gpu)
         roi_d = F.grid_sample(eyes_y[st["dmg_idx"]], g_d, mode="bilinear", padding_mode="zeros", align_corners=False)
         strip_h = F.grid_sample(eyes_y[st["hlth_idx"]], g_h, mode="bilinear", padding_mode="zeros", align_corners=False)
         mask_eq = F.grid_sample(st["raw_mask"], g_d, mode="bilinear", padding_mode="zeros", align_corners=False)
@@ -851,6 +982,17 @@ def _track_one_frame(bl, br, idx, y_size, src_w, src_h, repair_states, dirs_y, c
             damaged_eye=st["damaged_eye"], eye_size=st["eye_size"], slope_reg=st["slope_reg"],
         )
         samples[i].append((a, b, c, d0))
+
+
+def _track_one_frame(bl, br, idx, y_size, src_w, src_h, repair_states, dirs_y, cam_params, stab_mats, rs_rotvecs, device, samples):
+    yl = torch.from_numpy(np.frombuffer(bl[:y_size], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
+    yr = torch.from_numpy(np.frombuffer(br[:y_size], dtype=np.uint8).copy()).view(1, 1, src_h, src_w).to(device).float()
+    roi_dirs = []
+    for st in repair_states:
+        rx0, rx1, ry0, ry1 = st["roi_dmg"]
+        lx0, lx1, ly0, ly1 = st["roi_hlth"]
+        roi_dirs.append((dirs_y[ry0:ry1, rx0:rx1], dirs_y[ly0:ly1, lx0:lx1]))
+    _track_one_frame_gpu((yl, yr), idx, src_w, src_h, repair_states, roi_dirs, cam_params, stab_mats, rs_rotvecs, device, samples)
 
 
 def apply_frame_repair_4p(ey, euv, g_y, idx, repair_states, strength_mult=1.0):
@@ -2309,6 +2451,69 @@ def cmd_calibrate(args):
     print(f"  {used} minta atlagolva | sensor_center_uv={center_uv} | area>0.5={int((mask_np>0.5).sum())} px")
 
 
+def repair_180_jpg_rgb(rgb_u8, meta, prof, device, strength_mult=1.0, seed_override=None):
+    """Apply 4-param planar stereo defect repair to a 3D 180 SBS equirectangular JPG (uint8 HxWx3)."""
+    h, w = rgb_u8.shape[:2]
+    eye_w, eye_h = w // 2, h
+    out_img = rgb_u8.copy()
+    cam_set = parse_opencv_yaml_text(meta["Cali"]) if meta.get("Cali") else None
+    sensor_size = prof.get("sensor_size", [3040, 3040])
+    base_dir = prof["_base_dir"]
+
+    for d in prof["defects"]:
+        mask_path = os.path.join(base_dir, d["mask_png"])
+        sensor_np = read_gray_png(mask_path, int(sensor_size[0]), int(sensor_size[1]))
+        sensor_t = torch.from_numpy(sensor_np).unsqueeze(0).unsqueeze(0).to(device).float()
+        damaged_eye = d.get("eye", "right")
+        if cam_set is not None and d["cam_key"] in cam_set:
+            # Vuze XR stitched JPG pixels are un-leveled; PosePitch/PoseRoll are metadata only
+            mask_full = project_sensor_mask_to_equirect(sensor_t, eye_w, eye_h, cam_set[d["cam_key"]], R_pose=None, device=device)
+        else:
+            mask_full = F.interpolate(sensor_t, size=(eye_h, eye_w), mode="bilinear", align_corners=False)[0, 0]
+
+        if seed_override is not None:
+            sx_full, sy_full = seed_override
+            t_cx = sx_full - eye_w if damaged_eye == "right" else sx_full
+            ys_m, xs_m = torch.nonzero(mask_full > 0.3, as_tuple=True)
+            cur_cx = float(xs_m.float().mean().item())
+            cur_cy = float(ys_m.float().mean().item())
+            mask_full = _shift_mask_tensor(mask_full.unsqueeze(0).unsqueeze(0), t_cx - cur_cx, sy_full - cur_cy)[0, 0]
+
+        roi_d, roi_h = compute_roi_from_mask(mask_full, eye_w, eye_h, damaged_eye=damaged_eye)
+        rx0, rx1, ry0, ry1 = roi_d
+        lx0, lx1, ly0, ly1 = roi_h
+        x_off, y_off = rx0 - lx0, ry0 - ly0
+        x_base_d = eye_w if damaged_eye == "right" else 0
+        x_base_h = 0 if damaged_eye == "right" else eye_w
+
+        roi_d_t = torch.from_numpy(out_img[ry0:ry1, x_base_d + rx0:x_base_d + rx1]).permute(2, 0, 1).unsqueeze(0).to(device).float()
+        strip_h_t = torch.from_numpy(rgb_u8[ly0:ly1, x_base_h + lx0:x_base_h + lx1]).permute(2, 0, 1).unsqueeze(0).to(device).float()
+        mask_t = mask_full[ry0:ry1, rx0:rx1].unsqueeze(0).unsqueeze(0)
+
+        if seed_override is None and cam_set is not None:
+            sx, sy, ok = _auto_refine_jpg_mask_offset(roi_d_t, strip_h_t, x_off, y_off, mask_t, damaged_eye, eye_h)
+            if ok:
+                mask_t = _shift_mask_tensor(mask_t, sx, sy)
+                print(f"  Auto igazitas ({d.get('id', d['cam_key'])}): shift=({sx:+.0f}, {sy:+.0f}) px")
+
+        with torch.no_grad():
+            a, b, c, d0, ring_corr = fit_planar_disparity_4p(
+                to_luma(roi_d_t), to_luma(strip_h_t), x_off, y_off, mask_t,
+                damaged_eye=damaged_eye, eye_size=eye_h, slope_reg=0.02,
+            )
+            dx_map, dy_map = eval_planar_disparity(a, b, c, d0, ry1 - ry0, rx1 - rx0, device)
+            wL = warp_eye_to_roi(strip_h_t, x_off, y_off, dx_map, dy_map)
+            W_h = (mask_t < 0.08).float()
+            sig = max(8.0, 40.0 * (eye_h / 3000.0))
+            delta = (gaussian_blur((roi_d_t - wL) * W_h, sig) / (gaussian_blur(W_h, sig) + 1e-4)).clamp(-35.0, 35.0)
+            alpha = (mask_t * float(d.get("strength", 1.15)) * float(strength_mult)).clamp(0.0, 1.0)
+            rep = (roi_d_t * (1.0 - alpha) + (wL + delta).clamp(0.0, 255.0) * alpha).clamp(0.0, 255.0)
+            out_img[ry0:ry1, x_base_d + rx0:x_base_d + rx1] = rep[0].permute(1, 2, 0).byte().cpu().numpy()
+            print(f"  {d.get('id', d['cam_key'])}: a={a:+.2f}, b={b:+.2f}, c={c:+.2f}, d0={d0:+.2f} px (ring_corr={ring_corr:.3f})")
+
+    return out_img
+
+
 def cmd_repair_jpg(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     files = []
@@ -2327,73 +2532,18 @@ def cmd_repair_jpg(args):
 
     for jp in files:
         meta = read_jpg_metadata(jp)
+        w, h = probe_image_size(jp)
+        if detect_jpg_is_360(meta, w):
+            print(f"Kihagyva (2D 360 JPG eszlelve; hasznald a vuze_cuda_render.py-t): {jp}")
+            continue
         serial = str(meta.get("Slno") or meta.get("SerialNumber") or "").strip()
         prof = load_defect_profile(serial, args.profile)
         if prof is None:
             print(f"Kihagyva (nincs profil a kamerahoz '{serial}'): {jp}")
             continue
 
-        w, h = probe_image_size(jp)
-        eye_w, eye_h = w // 2, h
         img = read_rgb_image(jp, w, h)
-        out_img = img.copy()
-
-        cam_set = parse_opencv_yaml_text(meta["Cali"]) if meta.get("Cali") else None
-        R_pose = _pose_rotation_matrix(meta.get("PosePitchDegrees", 0.0), meta.get("PoseRollDegrees", 0.0)) if cam_set is not None else None
-        sensor_size = prof.get("sensor_size", [3040, 3040])
-        base_dir = prof["_base_dir"]
-
-        for d in prof["defects"]:
-            mask_path = os.path.join(base_dir, d["mask_png"])
-            sensor_np = read_gray_png(mask_path, int(sensor_size[0]), int(sensor_size[1]))
-            sensor_t = torch.from_numpy(sensor_np).unsqueeze(0).unsqueeze(0).to(device).float()
-            damaged_eye = d.get("eye", "right")
-            if cam_set is not None and d["cam_key"] in cam_set:
-                mask_full = project_sensor_mask_to_equirect(sensor_t, eye_w, eye_h, cam_set[d["cam_key"]], R_pose=R_pose, device=device)
-            else:
-                mask_full = F.interpolate(sensor_t, size=(eye_h, eye_w), mode="bilinear", align_corners=False)[0, 0]
-
-            # If explicit --seed given, shift mask centroid there directly
-            if seed_override is not None:
-                sx_full, sy_full = seed_override
-                t_cx = sx_full - eye_w if damaged_eye == "right" else sx_full
-                ys_m, xs_m = torch.nonzero(mask_full > 0.3, as_tuple=True)
-                cur_cx = float(xs_m.float().mean().item())
-                cur_cy = float(ys_m.float().mean().item())
-                mask_full = _shift_mask_tensor(mask_full.unsqueeze(0).unsqueeze(0), t_cx - cur_cx, sy_full - cur_cy)[0, 0]
-
-            roi_d, roi_h = compute_roi_from_mask(mask_full, eye_w, eye_h, damaged_eye=damaged_eye)
-            rx0, rx1, ry0, ry1 = roi_d
-            lx0, lx1, ly0, ly1 = roi_h
-            x_off, y_off = rx0 - lx0, ry0 - ly0
-            x_base_d = eye_w if damaged_eye == "right" else 0
-            x_base_h = 0 if damaged_eye == "right" else eye_w
-
-            roi_d_t = torch.from_numpy(out_img[ry0:ry1, x_base_d + rx0:x_base_d + rx1]).permute(2, 0, 1).unsqueeze(0).to(device).float()
-            strip_h_t = torch.from_numpy(img[ly0:ly1, x_base_h + lx0:x_base_h + lx1]).permute(2, 0, 1).unsqueeze(0).to(device).float()
-            mask_t = mask_full[ry0:ry1, rx0:rx1].unsqueeze(0).unsqueeze(0)
-
-            # Bounded auto-alignment for Vuze Studio/in-camera JPG convergence shifts
-            if seed_override is None and cam_set is not None:
-                sx, sy, ok = _auto_refine_jpg_mask_offset(roi_d_t, strip_h_t, x_off, y_off, mask_t, damaged_eye, eye_h)
-                if ok:
-                    mask_t = _shift_mask_tensor(mask_t, sx, sy)
-                    print(f"  Auto igazitas ({d.get('id', d['cam_key'])}): shift=({sx:+.0f}, {sy:+.0f}) px")
-
-            with torch.no_grad():
-                a, b, c, d0, ring_corr = fit_planar_disparity_4p(
-                    to_luma(roi_d_t), to_luma(strip_h_t), x_off, y_off, mask_t,
-                    damaged_eye=damaged_eye, eye_size=eye_h, slope_reg=0.02,
-                )
-                dx_map, dy_map = eval_planar_disparity(a, b, c, d0, ry1 - ry0, rx1 - rx0, device)
-                wL = warp_eye_to_roi(strip_h_t, x_off, y_off, dx_map, dy_map)
-                W_h = (mask_t < 0.08).float()
-                sig = max(8.0, 40.0 * (eye_h / 3000.0))
-                delta = (gaussian_blur((roi_d_t - wL) * W_h, sig) / (gaussian_blur(W_h, sig) + 1e-4)).clamp(-35.0, 35.0)
-                alpha = (mask_t * float(d.get("strength", 1.15)) * float(args.strength)).clamp(0.0, 1.0)
-                rep = (roi_d_t * (1.0 - alpha) + (wL + delta).clamp(0.0, 255.0) * alpha).clamp(0.0, 255.0)
-                out_img[ry0:ry1, x_base_d + rx0:x_base_d + rx1] = rep[0].permute(1, 2, 0).byte().cpu().numpy()
-                print(f"  {d.get('id', d['cam_key'])}: a={a:+.2f}, b={b:+.2f}, c={c:+.2f}, d0={d0:+.2f} px (ring_corr={ring_corr:.3f})")
+        out_img = repair_180_jpg_rgb(img, meta, prof, device, strength_mult=float(args.strength), seed_override=seed_override)
 
         out_path = args.output or (os.path.splitext(jp)[0] + args.suffix + ".jpg")
         write_rgb_image(out_path, out_img, jpeg_q=args.quality)

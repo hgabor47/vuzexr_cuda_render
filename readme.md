@@ -20,7 +20,7 @@ C:\VUZE\.venv\Scripts\Activate.ps1
 
 | Fájl / Mappa | Szerepe |
 | --- | --- |
-| `vuze_cuda_render.py` | Nyers Vuze XR MP4 → automatikusan **3D 180° SBS** (`left-right`) vagy **2D 360° equirectangular** (`mono`) stabilizált, vízszintezett 10-bites HEVC Main 10 videó |
+| `vuze_cuda_render.py` | Automatikus kiterjesztés-alapú feldolgozó: nyers Vuze XR **MP4** → stabilizált, vízszintezett 10-bit HEVC Main 10 videó; kész Vuze XR **JPG** (`.jpg`/`.jpeg`, akár `*.JPG`) → vízszintezett, lencsehiba-javított, zajszűrt/élesített **3D 180° SBS** vagy **2D 360° mono** fotó |
 | `vuze_lens_repair.py` | Lencsesérülés kalibrálás (`calibrate`), sztereó JPG fotójavítás (`repair-jpg`) és a közös 4-paraméteres GPU motor |
 | `lens_masks/` | Kamera-szériaszám alapú lencsemaszkok (`<serial>_<CAM>.png`), profilok (`<serial>_defect.json`) és ellenőrző előnézetek (`<serial>_preview.png`) |
 
@@ -40,7 +40,17 @@ python vuze_cuda_render.py HET_2755.MP4 --smooth 2.0 --rs-ms 15
 # Lencsejavítás kikapcsolása vagy manuális finomhangolás
 python vuze_cuda_render.py HET_2755.MP4 --lens-repair off
 python vuze_cuda_render.py HET_2755.MP4 --repair-stride 1 --repair-strength 1.0
+
+# Vuze XR JPG fotók (automatikus 3D 180° SBS / 2D 360° mono felismerés, horizontzárás + javítás + zajszűrés/CAS)
+python vuze_cuda_render.py HET_2656.JPG
+python vuze_cuda_render.py HET_2687.JPG
+python vuze_cuda_render.py *.JPG -q 2
 ```
+
+### JPG mód (`.jpg` / `.jpeg`)
+A program kiterjesztés alapján automatikusan JPG módra vált, és az `XMP-app:Scfg` (tartalékként `FullPanoWidthPixels`) alapján felismeri a két formátumot:
+- **3D 180° SBS JPG (`Scfg=180`):** 4-paraméteres sík-illesztett lencsehiba-javítás a másik szemből, `PosePitch/PoseRoll` alapú gömbi horizont-vízszintezés (és nullázás az XMP-GPano-ban), automata GPU bilaterális zajszűrés + CAS élesítés, teljes EXIF/XMP megőrzéssel (`<nev>_180_SBS.jpg`).
+- **2D 360° mono JPG (`Scfg=360`):** lencsefolt-maszk rávetítése és optikai `dehaze_360_lens` fátyolcsökkentés, körkörösen folytonos (`±180°` varratmentes) 360° gömbi horizont-vízszintezés, automata GPU bilaterális zajszűrés + CAS élesítés, teljes EXIF/XMP megőrzéssel (`<nev>_360.jpg`).
 
 ### Mit csinál automatikusan?
 - Kiolvassa a nyers MP4 belső atomjait (`cali`, `lcrp`, `rcrp`, `slno`, `bmdt`, `scfg`).
@@ -58,8 +68,9 @@ python vuze_cuda_render.py HET_2755.MP4 --repair-stride 1 --repair-strength 1.0
 
 | Kapcsoló | Alapérték | Leírás |
 | --- | --- | --- |
-| `input` | *(kötelező)* | Nyers Vuze XR MP4 fájl |
-| `-o`, `--output` | `<input>_180_SBS_hevc.mp4` | Kimeneti H.265 MP4 útvonala |
+| `input` | *(kötelező)* | Nyers Vuze XR MP4 vagy összefűzött JPG fájl(ok) (pl. `*.JPG`) |
+| `-o`, `--output` | automatikus (`_180_SBS_hevc.mp4` / `_360_hevc.mp4` / `_180_SBS.jpg` / `_360.jpg`) | Kimeneti fájl útvonala (csak 1 bemenetnél) |
+| `-q`, `--jpeg-quality` | `2` | JPG mód: FFmpeg JPEG minőség (kisebb = jobb) |
 | `--stab` | `both` | Stabilizáció mód: `none`, `shake`, `horizon`, `both` |
 | `--eye` | `2880` | Egy szem felbontása px-ben (`2880` → `5760×2880`, páros szám kell) |
 | `--cq` | `17` | NVENC / x265 minőség (kisebb = jobb minőség, nagyobb fájl) |
@@ -78,7 +89,8 @@ python vuze_cuda_render.py HET_2755.MP4 --repair-stride 1 --repair-strength 1.0
 | `--lens-repair` | `auto` | Lencsehiba-javítás: `auto` (szériaszám alapján), `off`, vagy profil `.json` útvonal |
 | `--repair-strength` | `1.0` | Lencsehiba-javítás erősség-szorzó |
 | `--repair-stride` | `2` | `Pass 1` követés lépésköze (`1` = minden frame, `2` = ~2× gyorsabb) |
-| `--no-seam-align` | ki | 360° mód: automata 4-DOF és lokális vízszintes varrat-igazítás kikapcsolása |
+| `--no-seam-align` | ki | 360° mód: automata 4-DOF és lokális 2D varrat-igazítás kikapcsolása |
+| `--seam-align-stride` | `2` | 360° mód: lokális 2D varrat-igazítás lépésköze (`2` = minden 2. képkocka, gyors kamera-elfordulásnál automata `1`; `1` = minden képkockán / kihagyás kikapcsolva) |
 | `--no-temporal-repair` | ki | 360° mód: időbeli (temporális) lencsefolt-pótlás kikapcsolása |
 | `--mask-expand` | `36.0` | 360° mód: lencsefolt-maszk kiterjesztése a külső fátyol-udvarra px-ben (`0` = ki) |
 | `--northlock` | `1` | 360° mód: iránytartás / World Lock (`1` = be [ZUPT + fix észak/horizont], `0` = ki / követő svenk) |

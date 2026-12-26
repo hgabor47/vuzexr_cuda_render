@@ -20,9 +20,30 @@ C:\VUZE\.venv\Scripts\Activate.ps1
 
 | Fájl / Mappa | Szerepe |
 | --- | --- |
-| `vuze_cuda_render.py` | Automatikus kiterjesztés-alapú feldolgozó: nyers Vuze XR **MP4** → stabilizált, vízszintezett 10-bit HEVC Main 10 videó; kész Vuze XR **JPG** (`.jpg`/`.jpeg`, akár `*.JPG`) → vízszintezett, lencsehiba-javított, zajszűrt/élesített **3D 180° SBS** vagy **2D 360° mono** fotó |
+| `vuze_cuda_render.py` | Főprogram (GUI + CLI): bemeneti fájl nélkül / `--ui=1` kapcsolóval megnyitja a grafikus felületet; fájl argumentummal parancssorból dolgozza fel a nyers **MP4** videókat és a kész **JPG** fotókat |
+| `vuze_ui.py` | Tkinter grafikus felület (`OPEN DIR`, `SAVE DIR`, fájllista kijelölővel, `OPEN` előnézet + `Foltjelölés`, `CONVERT` folyamatjelzőkkel és élő naplóval) |
+| `build_exe.bat` | PyInstaller (`onedir`) EXE fordító szkript (`dist\vuze_cuda_render\vuze_cuda_render.exe`) |
 | `vuze_lens_repair.py` | Lencsesérülés kalibrálás (`calibrate`), sztereó JPG fotójavítás (`repair-jpg`) és a közös 4-paraméteres GPU motor |
 | `lens_masks/` | Kamera-szériaszám alapú lencsemaszkok (`<serial>_<CAM>.png`), profilok (`<serial>_defect.json`) és ellenőrző előnézetek (`<serial>_preview.png`) |
+
+---
+
+## 0. Grafikus felület (UI) és EXE fordítás
+
+```powershell
+# Grafikus felület indítása (fájl argumentum nélkül alapból ez indul)
+python vuze_cuda_render.py
+python vuze_cuda_render.py --ui=1
+
+# Parancssori mód kényszerítése
+python vuze_cuda_render.py --ui=0
+```
+
+- **`OPEN DIR` / `SAVE DIR`:** munkakönyvtár és mentési könyvtár választása (ha nincs külön `SAVE DIR`, az `OPEN DIR`-be ment).
+- **Bal oldali lista:** több soros kijelölés (`Shift` / `Ctrl` / `Ctrl+A`, illetve `Mind kijelöl` / `Töröl`), fájlnév, automatikus típus (`3D 180 MP4`, `2D 360 MP4`, `3D 180 JPG`, `2D 360 JPG`), méret, dátum és állapot.
+- **`OPEN` és `Foltjelölés`:** a kiválasztott fájl előnézete a jobb oldalon jelenik meg. **3D 180° SBS JPG** képen a `Foltjelölés` gombbal a lencsefolt közepére kattintva (`Folt mentése`) azonnal elkészül és mentődik a kamera profilja (`lens_masks\<serial>_defect.json` + PNG maszk).
+- **`CONVERT` / `STOP`:** a kijelölt fájlokat sorban, **alapértelmezett paraméterekkel** konvertálja; lent látszik az összesített és az aktuális fájl állapota + élő napló.
+- **EXE fordítás:** futtasd a `build_exe.bat` fájlt (a PyInstaller telepítése után: `.venv\Scripts\python.exe -m pip install pyinstaller`). A `dist\vuze_cuda_render\vuze_cuda_render.exe` alapból/argumentum nélkül UI-ban indul, fájlnévvel parancssorban fut. Az `ffmpeg.exe`, `ffprobe.exe` és `exiftool.exe` legyen a `PATH`-ban (vagy az EXE mellett).
 
 ---
 
@@ -68,7 +89,8 @@ A program kiterjesztés alapján automatikusan JPG módra vált, és az `XMP-app
 
 | Kapcsoló | Alapérték | Leírás |
 | --- | --- | --- |
-| `input` | *(kötelező)* | Nyers Vuze XR MP4 vagy összefűzött JPG fájl(ok) (pl. `*.JPG`) |
+| `input` | *(opcionális)* | Nyers Vuze XR MP4 vagy összefűzött JPG fájl(ok) (pl. `*.JPG`); üresen UI mód indul |
+| `--ui [0\|1]` | auto | Grafikus felület (`1` = be, `0` = ki / csak parancssor) |
 | `-o`, `--output` | automatikus (`_180_SBS_hevc.mp4` / `_360_hevc.mp4` / `_180_SBS.jpg` / `_360.jpg`) | Kimeneti fájl útvonala (csak 1 bemenetnél) |
 | `-q`, `--jpeg-quality` | `2` | JPG mód: FFmpeg JPEG minőség (kisebb = jobb) |
 | `--stab` | `both` | Stabilizáció mód: `none`, `shake`, `horizon`, `both` |

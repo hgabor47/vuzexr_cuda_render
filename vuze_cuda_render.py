@@ -1964,6 +1964,7 @@ def render_vuze(
     northlock=1,
     temporal_repair=True,
     mask_expand=36.0,
+    cancel_event=None,
 ): # optimalizalt batch-elt CUDA + 10-bit NVENC pipeline
     if eye_size <= 0 or eye_size % 2 != 0:
         raise ValueError(f"Az --eye erteknek pozitiv paros szamnak kell lennie, kapott: {eye_size}")
@@ -2228,6 +2229,9 @@ def render_vuze(
     try:
         with torch.no_grad():
             while not stop_event.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    stop_event.set()
+                    break
                 try:
                     item = q_in.get(timeout=0.5)
                 except queue.Empty:
@@ -2525,6 +2529,13 @@ def render_vuze(
         rc_r = dec_right.wait()
         rc_e = enc.wait()
 
+    if cancel_event is not None and cancel_event.is_set():
+        if os.path.isfile(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        raise InterruptedError("Felhasznalo altal megszakitva.")
     if err_box:
         raise RuntimeError("; ".join(err_box))
     if rc_l != 0 or rc_r != 0 or rc_e != 0:
@@ -2724,8 +2735,11 @@ def render_vuze_jpg(
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
     ap = argparse.ArgumentParser()
-    ap.add_argument("input", nargs="+", help="Nyers Vuze XR MP4 vagy osszefuzott JPG fajl(ok) (pl. *.JPG)")
+    ap.add_argument("input", nargs="*", help="Nyers Vuze XR MP4 vagy osszefuzott JPG fajl(ok) (pl. *.JPG)")
+    ap.add_argument("--ui", type=int, choices=[0, 1], default=None, help="Grafikus felulet (1=be [alap bemeneti fajl nelkul], 0=ki / csak parancssor)")
     ap.add_argument("-o", "--output", default=None, help="Kimeneti fajl (csak 1 bemenetnel)")
     ap.add_argument("-q", "--jpeg-quality", type=int, default=2, help="JPG mod: FFmpeg JPEG minoseg (kisebb=jobb, alap: 2)")
     ap.add_argument("--stab", choices=["none", "shake", "horizon", "both"], default="both", help="Stabilizacio mod")
@@ -2753,6 +2767,15 @@ if __name__ == "__main__":
     ap.add_argument("--northlock", type=int, choices=[0, 1], default=1, help="360 mod: iranytartas / World Lock (1=be [alap], 0=ki / koveto svenk)")
     ap.add_argument("--tag-only", choices=["mono", "left-right"], default=None, help="Csak VLC-kompatibilis spatial metadata beleirasa (rendereles nelkul)")
     args = ap.parse_args()
+    want_ui = (args.ui == 1) or (args.ui is None and not args.input and not args.tag_only)
+    if want_ui:
+        initial_dir = args.input[0] if (args.input and os.path.isdir(args.input[0])) else None
+        from vuze_ui import launch_ui
+        launch_ui(initial_dir=initial_dir)
+        raise SystemExit(0)
+    if not args.input and not args.tag_only:
+        ap.print_help()
+        raise SystemExit(0)
     inputs = []
     for pat in args.input:
         if any(ch in pat for ch in ("*", "?", "[")):

@@ -17,7 +17,13 @@ import yaml
 import torch
 import torch.nn.functional as F
 
-DEFAULT_MASKS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lens_masks")
+def get_app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+DEFAULT_MASKS_DIR = os.path.join(get_app_dir(), "lens_masks")
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +159,37 @@ def read_jpg_metadata(jpg_path):
         return items[0] if items else {}
     except json.JSONDecodeError:
         return {}
+
+
+def read_jpg_metadata_batch(jpg_paths):
+    """Read compact metadata for many JPGs in batched exiftool calls."""
+    exiftool = find_exiftool()
+    out = {}
+    if not exiftool or not jpg_paths:
+        return out
+    chunk_sz = 50
+    for i in range(0, len(jpg_paths), chunk_sz):
+        chunk = list(jpg_paths[i:i + chunk_sz])
+        cmd = [
+            exiftool, "-j", "-n",
+            "-XMP-app:Scfg",
+            "-XMP-app:Slno",
+            "-XMP-exifEX:SerialNumber",
+            "-XMP-GPano:FullPanoWidthPixels",
+            "-ImageWidth", "-ImageHeight",
+        ] + chunk
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if not res.stdout.strip():
+            continue
+        try:
+            items = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            continue
+        for item in items:
+            sf = item.get("SourceFile")
+            if sf:
+                out[os.path.normcase(os.path.abspath(sf))] = item
+    return out
 
 
 def parse_opencv_yaml_text(txt):
@@ -2192,20 +2229,16 @@ def _shift_mask_tensor(mask_t, sx, sy):
     return F.grid_sample(mask_t, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
 
 
-def cmd_calibrate(args):
+def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, strength=1.15, out_dir=None, ref_eye_size=None):
+    """Calibrate lens defect mask and profile JSON from MP4 and/or 3D 180 SBS JPG files."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    inputs = []
-    for pat in args.inputs:
-        matched = sorted(glob.glob(pat))
-        inputs.extend(matched if matched else [pat])
     if not inputs:
-        raise SystemExit("Nincs bemeneti fajl.")
+        raise ValueError("Nincs bemeneti fajl a kalibraciohoz.")
 
     mp4s = [p for p in inputs if p.lower().endswith((".mp4", ".mov"))]
     jpgs = [p for p in inputs if p.lower().endswith((".jpg", ".jpeg"))]
 
     # Load camera serial + calibration from first available MP4 or JPG
-    serial = args.serial
     cam_set = None
     sensor_size = [3040, 3040]
     eye_size = 3000
@@ -2218,21 +2251,24 @@ def cmd_calibrate(args):
         sensor_size = [int(v) for v in cam_set["CAM_0"].get("StraightSrcImageSize", [3040, 3040])]
     elif jpgs:
         meta = read_jpg_metadata(jpgs[0])
+        w_j, h_j = probe_image_size(jpgs[0])
+        if detect_jpg_is_360(meta, w_j):
+            raise ValueError("A foltkalibraciohoz 3D 180 SBS JPG vagy nyers MP4 szukseges (2D 360 JPG-n nincs masik szem).")
         if not serial:
             serial = str(meta.get("Slno") or meta.get("SerialNumber") or "GENERIC").strip()
         if meta.get("Cali"):
             cam_set = parse_opencv_yaml_text(meta["Cali"])
             sensor_size = [int(v) for v in cam_set["CAM_0"].get("StraightSrcImageSize", [3040, 3040])]
-        w_j, h_j = probe_image_size(jpgs[0])
         eye_size = h_j
 
     if not serial:
         serial = "GENERIC"
 
     # Determine seed point (full SBS coordinates)
-    if args.seed:
-        seed_x, seed_y = [int(float(v)) for v in args.seed.split(",")]
-        ref_eye_size = 3000 if (not jpgs or mp4s) else probe_image_size(jpgs[0])[1]
+    if seed_xy is not None:
+        seed_x, seed_y = int(round(seed_xy[0])), int(round(seed_xy[1]))
+        if ref_eye_size is None:
+            ref_eye_size = 3000 if (not jpgs or mp4s) else probe_image_size(jpgs[0])[1]
     else:
         first = inputs[0]
         if first.lower().endswith((".jpg", ".jpeg")):
@@ -2258,7 +2294,7 @@ def cmd_calibrate(args):
             ref_eye_size = 1500
         seed_x, seed_y = _pick_seed_interactive(preview)
 
-    # Convert seed to 3000x3000 eye coords
+    # Convert seed to eye coords
     if seed_x >= ref_eye_size:
         damaged_eye = "right"
         cx_eye = (seed_x - ref_eye_size) * (eye_size / ref_eye_size)
@@ -2347,7 +2383,7 @@ def cmd_calibrate(args):
             print(f"  {tag}: ring_corr={ring_corr:.3f}, a={a:+.1f}, d0={d0:+.1f} px")
 
     if mp4s:
-        per_mp4 = max(1, args.samples // len(mp4s))
+        per_mp4 = max(1, int(samples) // len(mp4s))
         for mp4 in mp4s:
             atoms = _extract_vuze_atoms_local(mp4)
             cs = parse_opencv_yaml_text(atoms["cali"].decode("utf-8", errors="ignore"))
@@ -2397,17 +2433,14 @@ def cmd_calibrate(args):
     mask_2d = (gaussian_blur((norm_mask * taper).clamp(0.0, 1.0), 14.0) * taper * 1.15).clamp(0.0, 1.0)
     mask_np = mask_2d[0, 0].cpu().numpy()
 
-    out_dir = args.out_dir or DEFAULT_MASKS_DIR
+    out_dir = out_dir or DEFAULT_MASKS_DIR
     os.makedirs(out_dir, exist_ok=True)
     mask_name = f"{serial}_{cam_key}.png"
     mask_path = os.path.join(out_dir, mask_name)
 
     if cam_set is not None:
-        R_pose = None
-        if not mp4s and jpgs:
-            meta0 = read_jpg_metadata(jpgs[0])
-            R_pose = _pose_rotation_matrix(meta0.get("PosePitchDegrees", 0.0), meta0.get("PoseRollDegrees", 0.0))
-        sensor_t = sensor_mask_from_equirect_roi(mask_np, rx0, ry0, eye_size, cam_set[cam_key], sensor_size, device, R_pose=R_pose)
+        # Vuze XR stitched JPG pixels are un-leveled; always project with R_pose=None
+        sensor_t = sensor_mask_from_equirect_roi(mask_np, rx0, ry0, eye_size, cam_set[cam_key], sensor_size, device, R_pose=None)
         sensor_np = sensor_t[0, 0].cpu().numpy()
         write_gray_png(mask_path, sensor_np)
         sy_i, sx_i = np.nonzero(sensor_np > 0.3)
@@ -2430,7 +2463,7 @@ def cmd_calibrate(args):
                 "eye": damaged_eye,
                 "mask_png": mask_name,
                 "sensor_center_uv": center_uv,
-                "strength": float(args.strength),
+                "strength": float(strength),
                 "slope_reg": 0.04,
                 "calibrated_from": [os.path.basename(p) for p in inputs],
             }
@@ -2449,6 +2482,37 @@ def cmd_calibrate(args):
     write_rgb_image(prev_path, np.concatenate([preview_roi, ov.astype(np.uint8)], axis=1))
     print(f"Kesz! Profil: {json_path} | Maszk: {mask_path} | Elonezet: {prev_path}")
     print(f"  {used} minta atlagolva | sensor_center_uv={center_uv} | area>0.5={int((mask_np>0.5).sum())} px")
+    return {
+        "json_path": json_path,
+        "mask_path": mask_path,
+        "preview_path": prev_path,
+        "serial": serial,
+        "cam_key": cam_key,
+        "damaged_eye": damaged_eye,
+        "center_uv": center_uv,
+        "used": used,
+    }
+
+
+def cmd_calibrate(args):
+    inputs = []
+    for pat in args.inputs:
+        matched = sorted(glob.glob(pat))
+        inputs.extend(matched if matched else [pat])
+    if not inputs:
+        raise SystemExit("Nincs bemeneti fajl.")
+    seed_xy = None
+    if args.seed:
+        sx, sy = [int(float(v)) for v in args.seed.split(",")]
+        seed_xy = (sx, sy)
+    calibrate_defect_profile(
+        inputs,
+        seed_xy=seed_xy,
+        samples=args.samples,
+        serial=args.serial,
+        strength=args.strength,
+        out_dir=args.out_dir,
+    )
 
 
 def repair_180_jpg_rgb(rgb_u8, meta, prof, device, strength_mult=1.0, seed_override=None):

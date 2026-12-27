@@ -13,11 +13,11 @@ GPU-accelerated (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) processor, stab
 ## Key Features
 
 - **Automatic format detection (MP4 and JPG):**
-  - **3D 180° SBS video (`scfg=180`):** automatic left/right eye pairing, 10-bit HEVC Main 10 (`p010le`), 2-pass GPU-vectorized 4-parameter planar stereo lens-damage repair.
+  - **3D 180° SBS video (`scfg=180`):** automatic left/right eye pairing, 10-bit HEVC Main 10 (`p010le`), 2-pass GPU-vectorized 4-parameter planar stereo lens-damage repair, and real-time horizon + 4-corner vertical stereo alignment (`--stereo-vfix 1`).
   - **2D 360° mono video (`scfg=360`):** **North Lock** heading & horizon lock (ZUPT dynamic gyro-bias tracking), automatic 4-DOF + **local 2D `(dx, dy)` seam alignment** (narrow `5°` seam, IMU motion-aware `--seam-align-stride`), optical `dehaze`, and **2-pass 3D spherical tangent-plane temporal defect replacement**.
-  - **3D 180° SBS JPG (`Scfg=180`):** 4-parameter stereo defect repair, spherical `PosePitch/PoseRoll` horizon leveling (with GPano reset to `0`), automatic GPU bilateral denoise + CAS sharpen.
+  - **3D 180° SBS JPG (`Scfg=180`):** 4-parameter stereo defect repair, spherical `PosePitch/PoseRoll` horizon leveling (with GPano reset to `0`), real-time horizon + 4-corner vertical stereo alignment (`--stereo-vfix 1`), automatic GPU bilateral denoise + CAS sharpen.
   - **2D 360° mono JPG (`Scfg=360`):** projected defect mask + optical `dehaze_360_lens`, `±180°` seamless circular horizon leveling, automatic denoise + CAS sharpen.
-- **IMU stabilization & image quality:** exact `bmdt` TLV telemetry (`500 Hz` IMU, `30 Hz` ISO & shutter), Mahony PI sensor fusion with auto `kp/ki`, dynamic shutter-aware `sync_ms`, `15 ms` rolling-shutter compensation, and `FlatNoise + ISO` adaptive bilateral denoise & coring CAS sharpen.
+- **IMU stabilization & image quality:** exact `bmdt` TLV telemetry (`500 Hz` IMU, `30 Hz` ISO & shutter), Mahony PI sensor fusion with auto `kp/ki`, dynamic shutter-aware `sync_ms`, `15 ms` rolling-shutter compensation, clip-level / image auto white balance (`--auto-wb 1`, linear median chromaticity with highlight roll-off & disco/stage-light protection), and `FlatNoise + ISO` adaptive bilateral denoise & coring CAS sharpen.
 - **VLC-compatible spatial metadata:** Spatial Media v1 (`exiftool -n`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`), plus binary Spatial Media v2 (`st3d=0` + `sv3d/equi`) MP4 box injection for 360° `mono` videos.
 - **Portable single-file Release EXE (~25 MB):** embeds `uv.exe` and automatically downloads the right **PyTorch CUDA (`cu124`)** or **CPU** runtime on first launch, plus `ffmpeg`, `ffprobe`, and `exiftool` if not already on `PATH`.
 - **CPU fallback:** automatically falls back to CPU / `libx265` when CUDA is unavailable. Runs comfortably on **8 GB NVIDIA GPUs** (actual peak PyTorch allocation ~2.1–2.3 GB).
@@ -157,6 +157,8 @@ python vuze_cuda_render.py *.JPG -q 2
 | `--no-temporal-repair` | off | 360° mode: disable temporal lens-defect replacement |
 | `--mask-expand` | `36.0` | 360° mode: dilate defect mask over outer scatter halo in px (`0` = off) |
 | `--northlock` | `1` | 360° mode: heading / World Lock (`1` = on [ZUPT + fixed north/horizon], `0` = off / follow pan) |
+| `--stereo-vfix` | `1` | 3D 180° SBS mode: real-time horizon + 4-corner vertical stereo alignment (`1` = on, `0` = off) |
+| `--auto-wb` | `1` | Automatic white balance (WB) color correction (`1` = on [clip-level for MP4], `0` = off) |
 | `--tag-only` | off | Inject VLC-compatible spatial metadata only (`mono` / `left-right`, no re-encode) |
 
 ---

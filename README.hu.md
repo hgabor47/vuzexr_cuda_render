@@ -13,11 +13,11 @@ GPU-gyorsított (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) feldolgozó, st
 ## Fő funkciók
 
 - **Automatikus formátumfelismerés (MP4 és JPG):**
-  - **3D 180° SBS videó (`scfg=180`):** bal/jobb szem automatikus párosítása, 10-bit HEVC Main 10 (`p010le`), 2-menetes GPU-gyorsított 4-paraméteres sztereó lencsesérülés-javítás.
+  - **3D 180° SBS videó (`scfg=180`):** bal/jobb szem automatikus párosítása, 10-bit HEVC Main 10 (`p010le`), 2-menetes GPU-gyorsított 4-paraméteres sztereó lencsesérülés-javítás, és valós idejű horizont + 4 sarok függőleges sztereó igazítás (`--stereo-vfix 1`).
   - **2D 360° mono videó (`scfg=360`):** **North Lock** irány- és horizontzárás (ZUPT dinamikus giroszkóp-bias követéssel), automata 4-DOF + **lokális 2D `(dx, dy)` varrat-igazítás** (`5°` keskeny varrat, IMU mozgásérzékelő `--seam-align-stride`), optikai `dehaze` és **2-menetes 3D gömbi érintősíkos temporális foltpótlás**.
-  - **3D 180° SBS JPG (`Scfg=180`):** 4-paraméteres sztereó foltjavítás, gömbi `PosePitch/PoseRoll` horizont-vízszintezés (+ GPano nullázás), automata GPU bilaterális zajszűrés + CAS élesítés.
+  - **3D 180° SBS JPG (`Scfg=180`):** 4-paraméteres sztereó foltjavítás, gömbi `PosePitch/PoseRoll` horizont-vízszintezés (+ GPano nullázás), valós idejű horizont + 4 sarok függőleges sztereó igazítás (`--stereo-vfix 1`), automata GPU bilaterális zajszűrés + CAS élesítés.
   - **2D 360° mono JPG (`Scfg=360`):** lencsefolt-maszk + optikai `dehaze_360_lens`, `±180°` varratmentes 360° horizont-vízszintezés, automata zajszűrés + CAS élesítés.
-- **IMU stabilizáció és képjavítás:** `bmdt` TLV telemetria (`500 Hz` IMU, `30 Hz` ISO és záridő), Mahony PI szenzorfúzió automata `kp/ki` értékkel, dinamikus záridő-alapú `sync_ms`, `15 ms` rolling shutter kompenzáció, `FlatNoise + ISO` alapú automata zajszűrés és zajküszöbös (coring) CAS élesítés.
+- **IMU stabilizáció és képjavítás:** `bmdt` TLV telemetria (`500 Hz` IMU, `30 Hz` ISO és záridő), Mahony PI szenzorfúzió automata `kp/ki` értékkel, dinamikus záridő-alapú `sync_ms`, `15 ms` rolling shutter kompenzáció, automata klip-/képszintű fehéregyensúly korrekció (`--auto-wb 1`, lineáris medián kromatikusság csúcsfény-védelemmel és diszkó/színpadi fény védelemmel), valamint `FlatNoise + ISO` alapú automata zajszűrés és zajküszöbös (coring) CAS élesítés.
 - **VLC-kompatibilis spatial metaadat:** Spatial Media v1 (`exiftool -n`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`), valamint 360° `mono` videóknál bináris Spatial Media v2 (`st3d=0` + `sv3d/equi`) MP4 box injektálás.
 - **Egyfájlos hordozható Release EXE (~25 MB):** beágyazott `uv.exe`-vel első indításkor automatikusan letölti a gépnek megfelelő **PyTorch CUDA (`cu124`)** vagy **CPU** futtatókörnyezetet, és szükség esetén az `ffmpeg`, `ffprobe` és `exiftool` binárisokat is.
 - **CPU fallback:** NVIDIA CUDA nélkül automatikusan CPU / `libx265` módban fut (8 GB-os NVIDIA GPU-n is biztonságosan működik, valós GPU memóriaigény ~2,1–2,3 GB).
@@ -157,6 +157,8 @@ python vuze_cuda_render.py *.JPG -q 2
 | `--no-temporal-repair` | ki | 360° mód: időbeli (temporális) lencsefolt-pótlás kikapcsolása |
 | `--mask-expand` | `36.0` | 360° mód: lencsefolt-maszk kiterjesztése a külső fátyol-udvarra px-ben (`0` = ki) |
 | `--northlock` | `1` | 360° mód: iránytartás / World Lock (`1` = be [ZUPT + fix észak/horizont], `0` = ki / követő svenk) |
+| `--stereo-vfix` | `1` | 3D 180° SBS mód: valós idejű horizont + 4 sarok függőleges sztereó igazítás (`1` = be, `0` = ki) |
+| `--auto-wb` | `1` | Automata fehéregyensúly (WB) színkorrekció (`1` = be [videónál klipenként fix], `0` = ki) |
 | `--tag-only` | ki | Csak VLC-kompatibilis spatial metaadat beleírása (`mono` / `left-right`, renderelés nélkül) |
 
 ---

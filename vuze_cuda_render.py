@@ -33,6 +33,12 @@ from vuze_lens_repair import (
     project_sensor_mask_to_equirect_360,
     detect_jpg_is_360,
     repair_180_jpg_rgb,
+    StereoVerticalFixer,
+    estimate_image_wb_gains,
+    estimate_video_wb_gains,
+    apply_wb_gains_rgb,
+    build_wb_yuv709_matrix,
+    apply_wb_gains_yuv,
 )
 
 
@@ -1964,6 +1970,8 @@ def render_vuze(
     northlock=1,
     temporal_repair=True,
     mask_expand=36.0,
+    stereo_vfix=1,
+    auto_wb=1,
     cancel_event=None,
 ): # optimalizalt batch-elt CUDA + 10-bit NVENC pipeline
     if eye_size <= 0 or eye_size % 2 != 0:
@@ -2225,6 +2233,18 @@ def render_vuze(
     seam_computed_cnt = 0
     normal_eof = False
     use_half_proj_180 = (eye_size >= 1024 and eye_size % 2 == 0)
+    stereo_vfixer = None
+    if not is_360 and bool(stereo_vfix):
+        stereo_vfixer = StereoVerticalFixer(eye_size, eye_size, device, stride=4, ema_alpha=0.25, swap_eyes=swap_eyes)
+        print("180 SBS fuggoleges sztereo korrekcio: aktiv (stride=4)")
+    wb_mat_yuv = None
+    if bool(auto_wb):
+        wb_gains = estimate_video_wb_gains(mp4_path, left_eye["stream_idx"], duration, iso_val=iso_med)
+        if wb_gains is not None:
+            wb_mat_yuv = build_wb_yuv709_matrix(wb_gains, device)
+            print(f"Auto WB: gain=(R={wb_gains[0]:.3f}, G={wb_gains[1]:.3f}, B={wb_gains[2]:.3f})")
+        else:
+            print("Auto WB: semleges kep (korrekcio nem szukseges)")
 
     try:
         with torch.no_grad():
@@ -2411,6 +2431,8 @@ def render_vuze(
                         ]
                         apply_360_temporal_repair(out_y, out_uv, m_rems, idx, temporal_states, dirs_y, dirs_uv, repair_strength=repair_strength)
 
+                    if wb_mat_yuv is not None:
+                        out_y, out_uv = apply_wb_gains_yuv(out_y, out_uv, wb_mat_yuv)
                     if denoise > 0.0:
                         out_y = bilateral_denoise(out_y, valid_y, denoise, is_chroma=False)
                         out_uv = bilateral_denoise(out_uv, valid_uv, denoise, is_chroma=True)
@@ -2451,6 +2473,10 @@ def render_vuze(
                         apply_frame_repair_4p(ey_f, euv_f, g_y, idx, repair_states, strength_mult=repair_strength)
                         ey = ey_f.to(pix_dtype)
                         euv = euv_f.to(pix_dtype)
+                    if stereo_vfixer is not None:
+                        ey, euv, valid_y = stereo_vfixer.apply_yuv(ey, euv, idx, valid_y=valid_y)
+                    if wb_mat_yuv is not None:
+                        ey, euv = apply_wb_gains_yuv(ey, euv, wb_mat_yuv)
                     if sharpen > 0.0:
                         ey = cas_sharpen_luma(ey, valid_y, sharpen)
 
@@ -2611,6 +2637,8 @@ def render_vuze_jpg(
     lens_repair="auto",
     repair_strength=1.0,
     jpeg_quality=2,
+    stereo_vfix=1,
+    auto_wb=1,
 ): # Vuze XR 3D 180 SBS es 2D 360 mono JPG feldolgozas GPU-n
     if mode not in ("none", "shake", "horizon", "both"):
         raise ValueError(f"Ismeretlen stabilizacio mod: {mode!r}")
@@ -2699,6 +2727,25 @@ def render_vuze_jpg(
             leveled = True
             print(f"Horizont vizszintezes: PosePitch={pitch_deg:+.2f} deg, PoseRoll={roll_deg:+.2f} deg -> 0.00 deg")
 
+        if not is_360 and bool(stereo_vfix):
+            vfixer = StereoVerticalFixer(h, w // 2, device, stride=1, swap_eyes=False)
+            rgb_t, valid_mask, vstats = vfixer.apply_rgb(rgb_t, valid_mask=valid_mask)
+            if vstats is not None:
+                print(
+                    f"180 SBS fuggoleges sztereo korrekcio: c0={vstats['c0']:+.1f}px, c1={vstats['c1']:+.1f}px, "
+                    f"k0={vstats['k0']:.1f}px, dy=[{vstats['dy_min']:+.1f}..{vstats['dy_max']:+.1f}]px (n={vstats['n_valid']})"
+                )
+            else:
+                print("180 SBS fuggoleges sztereo korrekcio: kihagyva (keves textura)")
+
+        if bool(auto_wb):
+            wb_gains = estimate_image_wb_gains(rgb, iso_val=iso_val)
+            if wb_gains is not None:
+                rgb_t = apply_wb_gains_rgb(rgb_t, wb_gains)
+                print(f"Auto WB: gain=(R={wb_gains[0]:.3f}, G={wb_gains[1]:.3f}, B={wb_gains[2]:.3f})")
+            else:
+                print("Auto WB: semleges kep (korrekcio nem szukseges)")
+
         if denoise > 0.0 or sharpen > 0.0:
             y_t, uv_t = _rgb_to_yuv709(rgb_t)
             y_t = y_t.to(pix_dtype)
@@ -2765,6 +2812,8 @@ if __name__ == "__main__":
     ap.add_argument("--no-temporal-repair", action="store_true", help="360 mod: idobeli (temporalis) lencsefolt-potlas kikapcsolasa")
     ap.add_argument("--mask-expand", type=float, default=36.0, help="360 mod: lencsefolt-maszk kiterjesztese a kulso fatyol-udvarra px-ben (alap: 36.0; 0=ki)")
     ap.add_argument("--northlock", type=int, choices=[0, 1], default=1, help="360 mod: iranytartas / World Lock (1=be [alap], 0=ki / koveto svenk)")
+    ap.add_argument("--stereo-vfix", type=int, choices=[0, 1], default=1, help="180 SBS mod: 4 sarok + horizont fuggoleges sztereo korrekcio (1=be [alap], 0=ki)")
+    ap.add_argument("--auto-wb", type=int, choices=[0, 1], default=1, help="Automata feheregyensuly (WB) korrekcio (1=be [alap], 0=ki)")
     ap.add_argument("--tag-only", choices=["mono", "left-right"], default=None, help="Csak VLC-kompatibilis spatial metadata beleirasa (rendereles nelkul)")
     args = ap.parse_args()
     want_ui = (args.ui == 1) or (args.ui is None and not args.input and not args.tag_only)
@@ -2813,6 +2862,8 @@ if __name__ == "__main__":
                 lens_repair=args.lens_repair,
                 repair_strength=args.repair_strength,
                 jpeg_quality=args.jpeg_quality,
+                stereo_vfix=args.stereo_vfix,
+                auto_wb=args.auto_wb,
             )
         else:
             if args.output:
@@ -2850,4 +2901,6 @@ if __name__ == "__main__":
                 northlock=args.northlock,
                 temporal_repair=not args.no_temporal_repair,
                 mask_expand=args.mask_expand,
+                stereo_vfix=args.stereo_vfix,
+                auto_wb=args.auto_wb,
             )

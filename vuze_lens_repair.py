@@ -2893,6 +2893,594 @@ def cmd_repair_jpg(args):
         print(f"Mentve: {out_path}")
 
 
+# ---------------------------------------------------------------------------
+# Automatic 3D 180 SBS vertical stereo alignment (horizon + 4 corners)
+# ---------------------------------------------------------------------------
+
+class StereoVerticalFixer:
+    """
+    Real-time vertical disparity compensator for 3D 180 SBS (horizon roll/pitch +
+    4-corner spherical epipolar geometry). Works identically on CUDA and CPU.
+    """
+
+    def __init__(self, eye_h, eye_w, device, stride=4, ema_alpha=0.25, swap_eyes=False):
+        self.eye_h = int(eye_h)
+        self.eye_w = int(eye_w)
+        self.device = device
+        self.stride = max(1, int(stride))
+        self.ema_alpha = float(ema_alpha)
+        self.swap_eyes = bool(swap_eyes)
+        self.ds = 8
+        self.dy_ema = None  # [1, 1, 64, 64] float32 in full-res px
+        self.last_stats = None
+
+        # Precompute coarse 64x64 angular grid
+        ch = cw = 64
+        uu = (torch.arange(cw, device=device, dtype=torch.float32) + 0.5) / cw
+        vv = (torch.arange(ch, device=device, dtype=torch.float32) + 0.5) / ch
+        lat_c = (0.5 - vv) * math.pi
+        lon_c = (uu - 0.5) * math.pi
+        lat_g, lon_g = torch.meshgrid(lat_c, lon_c, indexing="ij")
+        self.sin_lon_64 = torch.sin(lon_g).view(1, 1, ch, cw)
+        self.g_64 = (torch.sin(lat_g) * torch.sin(lon_g)).view(1, 1, ch, cw)
+        lat_deg_abs = lat_g.abs() * (180.0 / math.pi)
+        self.pole_taper_64 = ((86.0 - lat_deg_abs) / 12.0).clamp(0.0, 1.0).view(1, 1, ch, cw)
+
+        # Cached normalized base grids for full Y and half UV warping
+        self._y_grid_cache = None
+        self._uv_grid_cache = None
+
+    def _get_base_grid(self, h, w, dtype=torch.float32):
+        key = (h, w, dtype)
+        if w == self.eye_w and h == self.eye_h and self._y_grid_cache is not None and self._y_grid_cache[0] == key:
+            return self._y_grid_cache[1], self._y_grid_cache[2]
+        if self._uv_grid_cache is not None and self._uv_grid_cache[0] == key:
+            return self._uv_grid_cache[1], self._uv_grid_cache[2]
+        ys = 2.0 * ((torch.arange(h, device=self.device, dtype=torch.float32) + 0.5) / h) - 1.0
+        xs = 2.0 * ((torch.arange(w, device=self.device, dtype=torch.float32) + 0.5) / w) - 1.0
+        by, bx = torch.meshgrid(ys, xs, indexing="ij")
+        bx = bx.to(dtype)
+        by = by.to(dtype)
+        if w == self.eye_w and h == self.eye_h:
+            self._y_grid_cache = (key, bx, by)
+        else:
+            self._uv_grid_cache = (key, bx, by)
+        return bx, by
+
+    @torch.no_grad()
+    def estimate_dy_coarse(self, y_l, y_r, valid_mask=None):
+        """
+        Estimate smooth [1, 1, 64, 64] vertical disparity dy (full-res px) where
+        L(x + dx, y + dy) == R(x, y). Returns None if insufficient texture.
+        """
+        ds = self.ds
+        l8 = F.avg_pool2d(y_l.float(), ds, stride=ds)
+        r8 = F.avg_pool2d(y_r.float(), ds, stride=ds)
+        _, _, h8, w8 = r8.shape
+        if h8 < 32 or w8 < 32:
+            return None
+
+        scale = self.eye_h / 3000.0
+        s_rng = min(max(scale, 0.25), 1.5)
+        dx_lo = -max(3, int(round(3.0 * s_rng)))
+        dx_hi = max(6, int(round(22.0 * s_rng)))
+        dy_abs = max(4, int(round(10.0 * s_rng)))
+        if self.swap_eyes:
+            dx_min, dx_max = -dx_hi, -dx_lo
+        else:
+            dx_min, dx_max = dx_lo, dx_hi
+        dy_min, dy_max = -dy_abs, dy_abs
+
+        # Keep search bounds safe for small resolutions
+        max_allow_x = max(2, (w8 - 16) // 2)
+        max_allow_y = max(2, (h8 - 16) // 2)
+        dx_min = max(dx_min, -max_allow_x)
+        dx_max = min(dx_max, max_allow_x)
+        dy_min = max(dy_min, -max_allow_y)
+        dy_max = min(dy_max, max_allow_y)
+
+        win = 11 if min(h8, w8) >= 64 else 7
+        p = win // 2
+        n_dx = dx_max - dx_min + 1
+        n_dy = dy_max - dy_min + 1
+
+        pad_l = p + max(0, -dx_min)
+        pad_r = p + max(0, dx_max)
+        pad_t = p + max(0, -dy_min)
+        pad_b = p + max(0, dy_max)
+        l_pad = F.pad(l8, (pad_l, pad_r, pad_t, pad_b), mode="replicate")
+        r_pad = F.pad(r8, (p, p, p, p), mode="replicate")
+
+        # Handle possibly negative dx_min > 0 or positive dx_max < 0 cleanly via offset
+        x_start_off = max(0, dx_min)
+        y_start_off = max(0, dy_min)
+
+        r_m = F.avg_pool2d(r_pad, win, stride=1)
+        r_var = (F.avg_pool2d(r_pad * r_pad, win, stride=1) - r_m * r_m).clamp(min=1e-6)
+        r_s = torch.sqrt(r_var)
+
+        lm_full = F.avg_pool2d(l_pad, win, stride=1)
+        ls_full = torch.sqrt((F.avg_pool2d(l_pad * l_pad, win, stride=1) - lm_full * lm_full).clamp(min=1e-6))
+
+        best_c = torch.full((1, 1, h8, w8), -2.0, device=self.device, dtype=torch.float32)
+        best_ix = torch.zeros((1, 1, h8, w8), device=self.device, dtype=torch.int64)
+        best_iy = torch.zeros((1, 1, h8, w8), device=self.device, dtype=torch.int64)
+        c_rows = []
+
+        dx_vals = torch.arange(dx_min, dx_max + 1, device=self.device, dtype=torch.float32)
+        for i_dy in range(n_dy):
+            y0_p = i_dy + y_start_off
+            if y0_p + h8 + 2 * p > l_pad.shape[2]:
+                c_rows.append(torch.full((1, 1, h8, w8), -2.0, device=self.device, dtype=torch.float32))
+                continue
+            l_row = l_pad[:, :, y0_p:y0_p + h8 + 2 * p, x_start_off:x_start_off + w8 + 2 * p + n_dx - 1]
+            l_win = l_row.unfold(3, w8 + 2 * p, 1).permute(3, 1, 2, 4, 0).squeeze(-1)  # [n_dx, 1, h8+2p, w8+2p]
+            rl_m = F.avg_pool2d(r_pad * l_win, win, stride=1)
+            lm_row = lm_full[:, :, y0_p:y0_p + h8, x_start_off:x_start_off + w8 + n_dx - 1]
+            ls_row = ls_full[:, :, y0_p:y0_p + h8, x_start_off:x_start_off + w8 + n_dx - 1]
+            l_m = lm_row.unfold(3, w8, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+            l_s = ls_row.unfold(3, w8, 1).permute(3, 1, 2, 4, 0).squeeze(-1)
+            corr_b = (rl_m - r_m * l_m) / (r_s * l_s + 1e-6)
+            row_c, row_ix = corr_b.max(dim=0, keepdim=True)
+            c_rows.append(row_c)
+            better = row_c > best_c
+            best_c = torch.where(better, row_c, best_c)
+            best_ix = torch.where(better, row_ix, best_ix)
+            best_iy = torch.where(better, torch.full_like(best_iy, i_dy), best_iy)
+
+        # 1D parabolic sub-pixel refinement in y
+        c_stack = torch.cat(c_rows, dim=0)  # [n_dy, 1, h8, w8]
+        iy_m = (best_iy - 1).clamp(0, n_dy - 1).squeeze(1)
+        iy_p = (best_iy + 1).clamp(0, n_dy - 1).squeeze(1)
+        c_m = c_stack.gather(0, iy_m.unsqueeze(0)).squeeze(0).unsqueeze(1)
+        c_p = c_stack.gather(0, iy_p.unsqueeze(0)).squeeze(0).unsqueeze(1)
+        denom = c_m - 2.0 * best_c + c_p
+        safe_d = torch.where(denom.abs() > 1e-6, denom, torch.full_like(denom, -1.0))
+        sub_dy = (0.5 * (c_m - c_p) / safe_d).clamp(-0.5, 0.5)
+        interior_y = (best_iy > 0) & (best_iy < (n_dy - 1)) & (denom.abs() > 1e-6)
+        sub_dy = torch.where(interior_y, sub_dy, torch.zeros_like(sub_dy))
+
+        dx_px = dx_vals[best_ix] * float(ds)
+        dy_px = (float(dy_min) + best_iy.float() + sub_dy) * float(ds)
+
+        # Angular grids at 1/8 scale
+        uu8 = (torch.arange(w8, device=self.device, dtype=torch.float32) + 0.5) / w8
+        vv8 = (torch.arange(h8, device=self.device, dtype=torch.float32) + 0.5) / h8
+        lat8_g, lon8_g = torch.meshgrid((0.5 - vv8) * math.pi, (uu8 - 0.5) * math.pi, indexing="ij")
+        lat8_g = lat8_g.view(1, 1, h8, w8)
+        lon8_g = lon8_g.view(1, 1, h8, w8)
+        sin_lon8 = torch.sin(lon8_g)
+        sin_lat8 = torch.sin(lat8_g)
+        eye_sign = -1.0 if self.swap_eyes else 1.0
+        dx_eff = dx_px * eye_sign
+        g_eff = sin_lat8 * sin_lon8 * eye_sign
+
+        # Border & valid_mask exclusion
+        mx = max(abs(dx_min), abs(dx_max)) + p
+        my = max(abs(dy_min), abs(dy_max)) + p
+        valid_8 = torch.ones((1, 1, h8, w8), device=self.device, dtype=torch.bool)
+        if mx > 0 and mx < w8 // 2:
+            valid_8[:, :, :, :mx] = False
+            valid_8[:, :, :, w8 - mx:] = False
+        if my > 0 and my < h8 // 2:
+            valid_8[:, :, :my, :] = False
+            valid_8[:, :, h8 - my:, :] = False
+        if valid_mask is not None:
+            if valid_mask.shape[0] >= 2:
+                vm_raw = valid_mask[0:1].float().minimum(valid_mask[1:2].float())
+            else:
+                vm_raw = valid_mask[0:1].float()
+            vm8 = (F.avg_pool2d(vm_raw, ds, stride=ds) > 0.99).float()
+            ek = 2 * max(mx, my) + 1
+            if ek <= min(h8, w8):
+                vm8 = (-F.max_pool2d(-vm8, ek, stride=1, padding=ek // 2) > 0.99).float()
+            valid_8 = valid_8 & (vm8 > 0.5)
+
+        lat_deg_abs = lat8_g.abs() * (180.0 / math.pi)
+        lon_deg_abs = lon8_g.abs() * (180.0 / math.pi)
+        conf_fit = (
+            valid_8
+            & (best_c >= 0.72)
+            & (r_s >= 4.0)
+            & (lat_deg_abs <= 65.0)
+            & (lon_deg_abs <= 75.0)
+            & (dx_eff > -12.0 * scale)
+        )
+        n_valid = int(conf_fit.sum().item())
+        if n_valid < 50:
+            return None
+
+        yv = dy_px[conf_fit].double().cpu().numpy()
+        s_lon = sin_lon8[conf_fit].double().cpu().numpy()
+        gv = g_eff[conf_fit].double().cpu().numpy()
+        cv = best_c[conf_fit].double().cpu().numpy()
+        sv = r_s[conf_fit].double().cpu().numpy()
+        lat_deg_v = lat8_g[conf_fit].abs().double().cpu().numpy() * (180.0 / math.pi)
+        w_base = np.clip((cv - 0.68) / 0.32, 0.0, 1.0) ** 2 * np.clip((sv - 3.0) / 10.0, 0.0, 1.0)
+
+        # 2-step rigid fit: estimate horizon (c0, c1) strictly on |lat|<=12 deg when well-textured
+        # so asymmetric near/far corners cannot bias rigid roll/pitch; fall back to joint 3-param fit otherwise.
+        delta_h = max(2.0, 6.0 * scale)
+        horiz_mask = lat_deg_v <= 12.0
+        if int(horiz_mask.sum()) >= 200:
+            yh = yv[horiz_mask]
+            X2 = np.stack([np.ones_like(yh), s_lon[horiz_mask]], axis=1)
+            reg2 = np.diag([1e-6, 1e-4])
+            w2_0 = w_base[horiz_mask]
+            w2_cur = w2_0.copy()
+            b2 = np.zeros(2, dtype=np.float64)
+            for _ in range(2):
+                X2w = X2 * w2_cur[:, None]
+                b2 = np.linalg.solve(X2w.T @ X2 + reg2, X2w.T @ yh)
+                res2 = np.abs(yh - X2 @ b2)
+                huber2 = np.where(res2 <= delta_h, 1.0, delta_h / (res2 + 1e-8))
+                w2_cur = w2_0 * huber2
+            c0 = float(np.clip(b2[0], -16.0 * scale, 16.0 * scale))
+            c1 = float(np.clip(b2[1], -24.0 * scale, 24.0 * scale))
+            off_m = np.abs(gv) >= 0.14
+            if np.any(off_m):
+                yv_rem = yv[off_m] - (c0 + c1 * s_lon[off_m])
+                g_off = gv[off_m]
+                w_off = w_base[off_m]
+                k0_raw = float((w_off * yv_rem * g_off).sum() / ((w_off * g_off * g_off).sum() + 1e-6))
+            else:
+                k0_raw = 0.0
+            k0_pos = float(np.clip(k0_raw, 0.0, 100.0 * scale))
+        else:
+            X = np.stack([np.ones_like(yv), s_lon, gv], axis=1)
+            reg = np.diag([1e-6, 1e-4, 1e-4])
+            w_cur = w_base.copy()
+            beta = np.zeros(3, dtype=np.float64)
+            for _ in range(2):
+                Xw = X * w_cur[:, None]
+                beta = np.linalg.solve(Xw.T @ X + reg, Xw.T @ yv)
+                res = np.abs(yv - X @ beta)
+                huber = np.where(res <= delta_h, 1.0, delta_h / (res + 1e-8))
+                w_cur = w_base * huber
+            c0 = float(np.clip(beta[0], -16.0 * scale, 16.0 * scale))
+            c1 = float(np.clip(beta[1], -24.0 * scale, 24.0 * scale))
+            k0_pos = float(np.clip(beta[2], 0.0, 100.0 * scale))
+
+        # Local residual corner inverse-depth surface K(lon, lat)
+        dy_rem = dy_px - (c0 + c1 * sin_lon8)
+        off_axis = valid_8 & (best_c >= 0.68) & (r_s >= 3.0) & (g_eff.abs() >= 0.14) & (dx_eff > -12.0 * scale)
+        g_safe = torch.where(g_eff.abs() >= 0.14, g_eff, torch.ones_like(g_eff))
+        k_pix = (dy_rem / g_safe).clamp(0.0, 120.0 * scale)
+        w_pix = (
+            ((best_c - 0.68) / 0.32).clamp(0.0, 1.0) ** 2
+            * (g_eff * g_eff)
+            * ((r_s - 3.0) / 10.0).clamp(0.0, 1.0)
+            * off_axis.float()
+        )
+        num_64 = gaussian_blur(F.adaptive_avg_pool2d(w_pix * k_pix, (64, 64)), 8.5)
+        den_64 = gaussian_blur(F.adaptive_avg_pool2d(w_pix, (64, 64)), 8.5)
+        prior_w = 0.002
+        k_coarse = ((num_64 + prior_w * k0_pos) / (den_64 + prior_w)).clamp(0.0, 100.0 * scale)
+
+        g_64_eff = self.g_64 * eye_sign
+        dy_coarse = ((c0 + c1 * self.sin_lon_64 + k_coarse * g_64_eff) * self.pole_taper_64).clamp(-64.0 * scale, 64.0 * scale)
+
+        self.last_stats = {
+            "c0": c0,
+            "c1": c1,
+            "k0": k0_pos,
+            "dy_min": float(dy_coarse.min().item()),
+            "dy_max": float(dy_coarse.max().item()),
+            "n_valid": n_valid,
+        }
+        return dy_coarse
+
+    @torch.no_grad()
+    def _warp_pair(self, t, dy_coarse, mode="bicubic", clamp_range=None):
+        _, _, h, w = t.shape
+        orig_dtype = t.dtype
+        dy_full = F.interpolate(dy_coarse, size=(h, w), mode="bicubic", align_corners=False)[0, 0]
+        bx, by = self._get_base_grid(h, w, dtype=torch.float32)
+        shift_norm = dy_full / float(self.eye_h)
+        gy_l = by + shift_norm
+        gy_r = by - shift_norm
+        grid = torch.stack([
+            torch.stack([bx, gy_l], dim=-1),
+            torch.stack([bx, gy_r], dim=-1),
+        ], dim=0)
+        out = F.grid_sample(t.float(), grid, mode=mode, padding_mode="border", align_corners=False)
+        if clamp_range is not None:
+            out = out.clamp(clamp_range[0], clamp_range[1])
+        return out.to(orig_dtype)
+
+    @torch.no_grad()
+    def apply_yuv(self, ey, euv, frame_idx, valid_y=None):
+        if self.dy_ema is None or (frame_idx % self.stride == 0):
+            dy_new = self.estimate_dy_coarse(ey[0:1], ey[1:2], valid_mask=valid_y)
+            if dy_new is not None:
+                if self.dy_ema is None:
+                    self.dy_ema = dy_new
+                else:
+                    a = self.ema_alpha
+                    self.dy_ema = (1.0 - a) * self.dy_ema + a * dy_new
+        if self.dy_ema is None:
+            return ey, euv, valid_y
+        ey_out = self._warp_pair(ey, self.dy_ema, mode="bicubic", clamp_range=(0.0, 255.0))
+        euv_out = self._warp_pair(euv, self.dy_ema, mode="bilinear", clamp_range=(0.0, 255.0))
+        valid_out = valid_y
+        if valid_y is not None:
+            valid_out = self._warp_pair(valid_y.float(), self.dy_ema, mode="nearest") > 0.5
+        return ey_out, euv_out, valid_out
+
+    @torch.no_grad()
+    def apply_rgb(self, rgb_t, valid_mask=None):
+        y_l = 0.2126 * rgb_t[0:1, 0:1] + 0.7152 * rgb_t[0:1, 1:2] + 0.0722 * rgb_t[0:1, 2:3]
+        y_r = 0.2126 * rgb_t[1:2, 0:1] + 0.7152 * rgb_t[1:2, 1:2] + 0.0722 * rgb_t[1:2, 2:3]
+        dy_coarse = self.estimate_dy_coarse(y_l, y_r, valid_mask=valid_mask)
+        if dy_coarse is None:
+            return rgb_t, valid_mask, None
+        self.dy_ema = dy_coarse
+        rgb_out = self._warp_pair(rgb_t, dy_coarse, mode="bicubic", clamp_range=(0.0, 255.0))
+        valid_out = valid_mask
+        if valid_mask is not None:
+            valid_out = self._warp_pair(valid_mask.float(), dy_coarse, mode="nearest") > 0.5
+        return rgb_out, valid_out, self.last_stats
+
+
+# ---------------------------------------------------------------------------
+# Automatic white balance (WB) color correction (image & clip-level video)
+# ---------------------------------------------------------------------------
+
+def _collect_wb_chrom_samples_np(rgb_u8, fisheye_circle=False):
+    """
+    Collect linear-RGB chromaticity ratios (R/G, B/G) from well-exposed,
+    moderately saturated pixels (strict sat<=0.60 to reject vivid neon lights).
+    Returns (rg, bg, valid_frac).
+    """
+    h, w = rgb_u8.shape[:2]
+    step = max(1, min(h, w) // 360)
+    sub = rgb_u8[::step, ::step]
+    sh, sw = sub.shape[:2]
+    rgb01 = sub.astype(np.float32) * (1.0 / 255.0)
+
+    r = rgb01[..., 0]
+    g = rgb01[..., 1]
+    b = rgb01[..., 2]
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    max_ch = np.maximum(np.maximum(r, g), b)
+    min_ch = np.minimum(np.minimum(r, g), b)
+    sat = (max_ch - min_ch) / (max_ch + 1e-5)
+
+    base = (luma >= 0.15) & (luma <= 0.85) & (max_ch <= 0.90)
+    if fisheye_circle:
+        yy, xx = np.ogrid[:sh, :sw]
+        cy, cx = (sh - 1) * 0.5, (sw - 1) * 0.5
+        rad = 0.45 * min(sh, sw)
+        circle_mask = ((xx - cx) ** 2 + (yy - cy) ** 2) <= (rad * rad)
+        base = base & circle_mask
+        active_area = int(circle_mask.sum())
+    else:
+        active_area = int(sh * sw)
+
+    valid = base & (sat <= 0.60)
+    n_valid = int(valid.sum())
+    valid_frac = float(n_valid) / float(max(active_area, 1))
+    if n_valid == 0:
+        return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), 0.0
+
+    lin = np.power(np.clip(rgb01[valid], 1e-5, 1.0), 2.2)
+    rg = (lin[:, 0] / lin[:, 1]).astype(np.float32)
+    bg = (lin[:, 2] / lin[:, 1]).astype(np.float32)
+    return rg, bg, valid_frac
+
+
+def _finalize_wb_from_chrom(rg_all, bg_all, iso_val=None, valid_frac=1.0, frame_chrom_std=None):
+    """
+    Convert pooled linear (R/G, B/G) ratios via median into luminance-preserving RGB gains.
+    Includes automatic disco/concert/stage-light guards (sparse frame, flashing video,
+    off-Planckian magenta/green/red tint, and deep blue stage light).
+    """
+    # Guard 1: dark / neon sparse scene
+    if rg_all is None or len(rg_all) < 200 or float(valid_frac) < 0.08:
+        return None
+    # Guard 2: flashing multi-color club/concert lighting across sampled video frames
+    if frame_chrom_std is not None and (frame_chrom_std[0] > 0.35 or frame_chrom_std[1] > 0.45):
+        return None
+
+    rg_med = float(np.median(rg_all))
+    bg_med = float(np.median(bg_all))
+
+    # Guard 3: Planckian locus (natural warm/cool light) & extreme blue stage guard
+    lr = math.log(max(rg_med, 1e-4))
+    lb = math.log(max(bg_med, 1e-4))
+    planck_err = abs(lr + 0.35 * lb)
+    conf_planck = max(0.0, min(1.0, (0.45 - planck_err) / 0.20))
+    conf_blue = max(0.0, min(1.0, (0.60 - lb) / 0.25))
+    wb_conf = conf_planck * conf_blue
+    if wb_conf < 0.15:
+        return None
+
+    e = np.array([max(rg_med, 1e-4), 1.0, max(bg_med, 1e-4)], dtype=np.float64)
+    e_lum = float(0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2])
+    raw_g = e_lum / e
+    if float(np.max(np.abs(raw_g - 1.0))) < 0.04:
+        return None
+
+    is_outdoor = (iso_val is not None and float(iso_val) <= 120.0)
+    base_strength = 0.30 if is_outdoor else 0.48
+    strength = base_strength * wb_conf
+    g = np.power(np.clip(raw_g, 0.20, 5.0), strength)
+
+    if is_outdoor:
+        g[0] = float(np.clip(g[0], 0.90, 1.12))
+        g[1] = float(np.clip(g[1], 0.94, 1.06))
+        g[2] = float(np.clip(g[2], 0.88, 1.15))
+    else:
+        g[0] = float(np.clip(g[0], 0.75, 1.25))
+        g[1] = float(np.clip(g[1], 0.88, 1.12))
+        g[2] = float(np.clip(g[2], 0.80, 1.52))
+
+    e_lum_after = float(0.2126 * (e[0] * g[0]) + 0.7152 * (e[1] * g[1]) + 0.0722 * (e[2] * g[2]))
+    if e_lum_after > 1e-6:
+        g = g * (e_lum / e_lum_after)
+    if g[2] > 1.62:
+        g = g * (1.62 / g[2])
+    return (float(g[0]), float(g[1]), float(g[2]))
+
+
+def _wb_vibrance_mult(gains):
+    """Subtle chroma recovery proportional to gamma-space boost of the weakest channel (usually Blue)."""
+    gs_max = max(max(float(v), 1e-6) for v in gains) ** (1.0 / 2.2)
+    return 1.0 + min(0.20, 0.58 * max(0.0, gs_max - 1.0))
+
+
+def _wb_scurve_amp(gains):
+    """Subtle filmic S-curve amplitude proportional to WB correction strength (0.0 when neutral)."""
+    gs_max = max(max(float(v), 1e-6) for v in gains) ** (1.0 / 2.2)
+    return min(0.024, 0.11 * max(0.0, gs_max - 1.0))
+
+
+def estimate_image_wb_gains(rgb_u8, iso_val=None):
+    """Estimate linear-RGB auto white-balance gains (gR, gG, gB) for a single image (or None)."""
+    rg, bg, valid_frac = _collect_wb_chrom_samples_np(rgb_u8, fisheye_circle=False)
+    return _finalize_wb_from_chrom(rg, bg, iso_val=iso_val, valid_frac=valid_frac)
+
+
+def estimate_video_wb_gains(mp4_path, stream_idx, duration, iso_val=None, n_samples=12):
+    """Sample n_samples frames across the video to compute one stable clip-level WB gain tuple (or None)."""
+    dur = float(duration) if duration and duration > 0.0 else 0.0
+    if dur <= 0.1:
+        timestamps = [0.0]
+    else:
+        timestamps = np.linspace(dur * 0.05, dur * 0.95, max(1, int(n_samples)))
+
+    rg_parts = []
+    bg_parts = []
+    vfracs = []
+    frame_lrs = []
+    frame_lbs = []
+    sz = 320
+    expected = sz * sz * 3
+    for ts in timestamps:
+        cmd = [
+            "ffmpeg", "-v", "error", "-ss", f"{float(ts):.3f}", "-i", mp4_path,
+            "-map", f"0:v:{int(stream_idx)}",
+            "-vf", f"scale={sz}:{sz}",
+            "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ]
+        try:
+            raw = subprocess.check_output(cmd)
+        except Exception:
+            continue
+        if len(raw) < expected:
+            continue
+        frame = np.frombuffer(raw[:expected], dtype=np.uint8).reshape(sz, sz, 3)
+        rg_f, bg_f, vf = _collect_wb_chrom_samples_np(frame, fisheye_circle=True)
+        vfracs.append(vf)
+        if len(rg_f) > 0:
+            rg_parts.append(rg_f)
+            bg_parts.append(bg_f)
+            if len(rg_f) >= 200:
+                frame_lrs.append(math.log(max(float(np.median(rg_f)), 1e-4)))
+                frame_lbs.append(math.log(max(float(np.median(bg_f)), 1e-4)))
+    if not rg_parts:
+        return None
+    avg_vf = float(np.mean(vfracs)) if vfracs else 0.0
+    f_std = (float(np.std(frame_lrs)), float(np.std(frame_lbs))) if len(frame_lrs) >= 4 else None
+    return _finalize_wb_from_chrom(
+        np.concatenate(rg_parts), np.concatenate(bg_parts),
+        iso_val=iso_val, valid_frac=avg_vf, frame_chrom_std=f_std,
+    )
+
+
+@torch.no_grad()
+def apply_wb_gains_rgb(rgb_t, gains):
+    """
+    Apply linear-RGB WB gains to [B, 3, H, W] float tensor (0..255) with shadow/highlight
+    roll-off, vibrance recovery, and subtle filmic S-curve contrast.
+    """
+    if gains is None:
+        return rgb_t
+    g = torch.tensor(gains, device=rgb_t.device, dtype=torch.float32).view(1, 3, 1, 1)
+    rgb_f = rgb_t.float()
+    y01 = (0.2126 * rgb_f[:, 0:1] + 0.7152 * rgb_f[:, 1:2] + 0.0722 * rgb_f[:, 2:3]) * (1.0 / 255.0)
+    sh = ((y01 - 0.06) / 0.20).clamp(0.0, 1.0)
+    sh = sh * sh * (3.0 - 2.0 * sh)
+    lin = (rgb_f * (1.0 / 255.0)).clamp(0.0, 1.0).pow(2.2)
+    hl = ((lin.max(dim=1, keepdim=True).values - 0.75) / 0.25).clamp(0.0, 1.0)
+    eff = (1.0 - hl) * sh
+    g_eff = g * eff + (1.0 - eff)
+    out = (lin * g_eff).clamp(0.0, 1.0).pow(1.0 / 2.2) * 255.0
+    sat_mult = _wb_vibrance_mult(gains)
+    if sat_mult > 1.001:
+        y_out = 0.2126 * out[:, 0:1] + 0.7152 * out[:, 1:2] + 0.0722 * out[:, 2:3]
+        out = (y_out + (out - y_out) * (1.0 + (sat_mult - 1.0) * eff)).clamp(0.0, 255.0)
+    c_amp = _wb_scurve_amp(gains)
+    if c_amp > 1e-4:
+        y_cur = (0.2126 * out[:, 0:1] + 0.7152 * out[:, 1:2] + 0.0722 * out[:, 2:3]) * (1.0 / 255.0)
+        y_new = (y_cur - c_amp * torch.sin((2.0 * math.pi) * y_cur)).clamp(0.0, 1.0)
+        out = (out * (y_new / (y_cur + 1e-4))).clamp(0.0, 255.0)
+    return out.to(rgb_t.dtype)
+
+
+def build_wb_yuv709_matrix(gains, device):
+    """Build exact 3x3 BT.709 YUV matrix applying gamma-space WB gains (gR, gG, gB)^(1/2.2) and vibrance recovery."""
+    gs = np.array([max(float(v), 1e-6) ** (1.0 / 2.2) for v in gains], dtype=np.float64)
+    kr, kg, kb = 0.2126, 0.7152, 0.0722
+    t_rgb2yuv = np.array([
+        [kr, kg, kb],
+        [-kr / 1.8556, -kg / 1.8556, (1.0 - kb) / 1.8556],
+        [(1.0 - kr) / 1.5748, -kg / 1.5748, -kb / 1.5748],
+    ], dtype=np.float64)
+    t_yuv2rgb = np.array([
+        [1.0, 0.0, 1.5748],
+        [1.0, -kb * 1.8556 / kg, -kr * 1.5748 / kg],
+        [1.0, 1.8556, 0.0],
+    ], dtype=np.float64)
+    m_yuv = t_rgb2yuv @ np.diag(gs) @ t_yuv2rgb
+    sat_mult = _wb_vibrance_mult(gains)
+    if sat_mult > 1.001:
+        m_yuv[1:, :] *= sat_mult
+    return torch.tensor(m_yuv, device=device, dtype=torch.float32)
+
+
+@torch.no_grad()
+def apply_wb_gains_yuv(ey, euv, M_yuv, scurve_amp=None):
+    """
+    Apply 3x3 BT.709 WB matrix to YUV tensors ey=[B,1,H,W], euv=[B,2,H/2,W/2]
+    with smooth shadow/highlight roll-off and subtle filmic S-curve contrast,
+    preserving dtypes and full-res luma sharpness.
+    """
+    if M_yuv is None:
+        return ey, euv
+    y_dtype = ey.dtype
+    uv_dtype = euv.dtype
+    ey_f = ey.float()
+    euv_f = euv.float()
+    y_half = F.avg_pool2d(ey_f, 2, stride=2)
+    u_c = euv_f[:, 0:1] - 128.0
+    v_c = euv_f[:, 1:2] - 128.0
+    sh = ((y_half - 15.0) / 51.0).clamp(0.0, 1.0)
+    sh = sh * sh * (3.0 - 2.0 * sh)
+    hl = ((y_half - 215.0) / 35.0).clamp(0.0, 1.0)
+    eff = (1.0 - hl) * sh
+
+    dy_half = ((M_yuv[0, 0] - 1.0) * y_half + M_yuv[0, 1] * u_c + M_yuv[0, 2] * v_c) * eff
+    du_half = (M_yuv[1, 0] * y_half + (M_yuv[1, 1] - 1.0) * u_c + M_yuv[1, 2] * v_c) * eff
+    dv_half = (M_yuv[2, 0] * y_half + M_yuv[2, 1] * u_c + (M_yuv[2, 2] - 1.0) * v_c) * eff
+
+    dy_full = F.interpolate(dy_half, size=ey_f.shape[2:], mode="bilinear", align_corners=False)
+    ey_out = (ey_f + dy_full).clamp(0.0, 255.0)
+    if scurve_amp is None:
+        uv_boost = max(0.0, float((M_yuv[1, 1] + M_yuv[2, 2]).item() * 0.5) - 1.0)
+        c_amp = min(0.024, 0.35 * uv_boost)
+    else:
+        c_amp = float(scurve_amp)
+    if c_amp > 1e-4:
+        ey_out = (ey_out - (c_amp * 255.0) * torch.sin((2.0 * math.pi / 255.0) * ey_out)).clamp(0.0, 255.0)
+    ey_out = ey_out.to(y_dtype)
+    euv_out = torch.cat([
+        (euv_f[:, 0:1] + du_half).clamp(0.0, 255.0),
+        (euv_f[:, 1:2] + dv_half).clamp(0.0, 255.0),
+    ], dim=1).to(uv_dtype)
+    return ey_out, euv_out
+
+
 def main():
     ap = argparse.ArgumentParser(description="Vuze XR sztereo lencseserules-kalibralo es 4-parameteres javito")
     sub = ap.add_subparsers(dest="cmd", required=True)

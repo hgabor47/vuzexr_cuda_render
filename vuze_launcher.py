@@ -19,7 +19,7 @@ import urllib.request
 
 IS_WIN = (sys.platform == "win32")
 IS_MAC = (sys.platform == "darwin")
-APP_FILES = ("vuze_cuda_render.py", "vuze_lens_repair.py", "vuze_ui.py", "vuze_rife.py")
+APP_FILES = ("vuze_cuda_render.py", "vuze_lens_repair.py", "vuze_ui.py", "vuze_rife.py", "vuze_fastdvdnet.py")
 
 WIN_FFMPEG_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 MAC_ARM64_FFMPEG_TAR_URL = "https://github.com/vanloctech/ffmpeg-macos/releases/latest/download/ffmpeg-macos-arm64.tar.gz"

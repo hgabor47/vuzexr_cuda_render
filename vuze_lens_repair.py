@@ -393,6 +393,7 @@ def read_jpg_metadata_batch(jpg_paths):
             "-XMP-app:Slno",
             "-XMP-exifEX:SerialNumber",
             "-XMP-GPano:FullPanoWidthPixels",
+            "-XMP-GSpherical:Stitched",
             "-ImageWidth", "-ImageHeight",
         ] + chunk
         res = subprocess.run(cmd, capture_output=True, text=True)

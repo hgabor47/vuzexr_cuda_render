@@ -5,6 +5,8 @@ import json
 import queue
 import threading
 import subprocess
+import webbrowser
+import importlib.metadata
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -23,10 +25,200 @@ from vuze_lens_repair import (
     compute_saved_fix_preview_points,
 )
 from vuze_rife import is_rife_model_installed, ensure_rife_model
+from vuze_fastdvdnet import (
+    is_fastdvdnet_model_installed,
+    ensure_fastdvdnet_model,
+    check_fastdvdnet_vram,
+    read_mp4_ai_denoise_map,
+)
 
 SUPPORTED_EXTS = (".mp4", ".mov", ".jpg", ".jpeg")
 RE_RENDER_FRAME = re.compile(r"Renderelve:\s*(\d+)\s*/\s*(\d+)")
+RE_AI_DN_LIVE = re.compile(r"AI-DN\s+(ON\s*\(s=[\d.]+\)|skip)")
 RE_PASS1_DONE = re.compile(r"Pass 1")
+RE_RENDERED_JPG_STEM = re.compile(r"(_180_LR_SBS|_180_SBS|_180_LR|_360|_repaired)$", re.IGNORECASE)
+RE_RENDERED_MP4_STEM = re.compile(r"(_hevc|_180_SBS|_360_hevc|_repaired)", re.IGNORECASE)
+COL_HEADERS = (
+    ("name", "Name"),
+    ("type", "Type"),
+    ("fps", "FPS"),
+    ("fix", "Fix"),
+    ("size", "Size"),
+    ("date", "Date"),
+    ("status", "Status"),
+)
+
+
+GITHUB_REPO_URL = "https://github.com/hgabor47/vuzexr_cuda_render"
+
+LICENSES_SUMMARY = """\
+Vuze XR CUDA Render — Third-Party Software & Open-Source Licenses
+=================================================================
+
+This application uses and/or downloads the following open-source components.
+Full license texts for Python packages installed in the active runtime are
+appended below whenever available from package metadata.
+
+-----------------------------------------------------------------
+1. COMPONENT OVERVIEW
+-----------------------------------------------------------------
+
+* Vuze XR CUDA Render
+  Author: Gabor Horvath (Prelimutens)
+  Co-developed with: Google Antigravity AI
+  Repository: https://github.com/hgabor47/vuzexr_cuda_render
+
+* Practical-RIFE v4.25 (IFNet_HDv3 / warplayer — on-demand download)
+  Authors: Zhewei Huang (hzwer) / Megvii Research & contributors
+  License: MIT License
+  Source:  https://github.com/hzwer/Practical-RIFE
+  License URL: https://github.com/hzwer/Practical-RIFE/blob/main/LICENSE
+  Note: Model weights (~24 MB) are NOT bundled inside the executable;
+        they are downloaded on demand into `models/` when 2x FPS is enabled.
+
+* FastDVDnet (on-demand download)
+  Authors: Matias Tassano, Julie Delon, Thomas Veit & contributors
+  License: MIT License
+  Source:  https://github.com/m-tassano/fastdvdnet
+  License URL: https://github.com/m-tassano/fastdvdnet/blob/master/LICENSE
+  Note: Model weights (~9.5 MB) are NOT bundled inside the executable;
+        they are downloaded on demand into `models/` when AI Denoise is enabled.
+
+* PyTorch (torch)
+  Copyright: Meta Platforms, Inc. and affiliates / PyTorch Contributors
+  License: BSD 3-Clause License (plus bundled third-party notices)
+  Source:  https://github.com/pytorch/pytorch
+  License URL: https://github.com/pytorch/pytorch/blob/main/LICENSE
+  Note: CUDA builds additionally include NVIDIA CUDA Runtime / cuDNN
+        redistributables governed by the NVIDIA CUDA Toolkit EULA:
+        https://docs.nvidia.com/cuda/eula/index.html
+
+* NumPy
+  Copyright: NumPy Developers
+  License: BSD 3-Clause License
+  Source:  https://github.com/numpy/numpy
+  License URL: https://github.com/numpy/numpy/blob/main/LICENSE.txt
+
+* PyYAML
+  Copyright: Kirill Simonov / Ingy dot Net & contributors
+  License: MIT License
+  Source:  https://github.com/yaml/pyyaml
+  License URL: https://github.com/yaml/pyyaml/blob/main/LICENSE
+
+* uv (bundled in portable release executables)
+  Copyright: Astral Software Inc.
+  License: Dual-licensed under Apache License 2.0 OR MIT License
+  Source:  https://github.com/astral-sh/uv
+  License URLs:
+    https://github.com/astral-sh/uv/blob/main/LICENSE-APACHE
+    https://github.com/astral-sh/uv/blob/main/LICENSE-MIT
+
+* PyInstaller (used to package the portable launcher executable)
+  Copyright: PyInstaller Development Team
+  License: GPLv2 with Bootloader Exception (allows distributing
+           proprietary or open-source bundled applications without
+           extending GPL to the user's code)
+  Source:  https://github.com/pyinstaller/pyinstaller
+  License URL: https://github.com/pyinstaller/pyinstaller/blob/develop/COPYING.txt
+
+* Python 3.12 & Tkinter
+  Copyright: Python Software Foundation (PSF)
+  License: PSF License Version 2 (Tcl/Tk under BSD-style terms)
+  Source:  https://www.python.org/
+  License URL: https://docs.python.org/3/license.html
+
+* FFmpeg & FFprobe (external standalone CLI subprocesses)
+  Copyright: FFmpeg Developers
+  License: LGPL v2.1+ or GPL v2+/v3+ depending on the installed build
+  Source & Download: https://ffmpeg.org/download.html
+  Legal / License:   https://ffmpeg.org/legal.html
+  Note: Invoked strictly as separate command-line processes (not linked
+        into this application). Complete corresponding source code is
+        available from https://ffmpeg.org/download.html.
+
+* ExifTool (external standalone CLI subprocess)
+  Copyright: Phil Harvey
+  License: Artistic License 1.0 OR GNU General Public License v1+
+  Source & Info: https://exiftool.org/
+  Note: Invoked strictly as a separate command-line process to read and
+        write camera/spatial EXIF and XMP metadata.
+
+-----------------------------------------------------------------
+2. MANDATORY NOTICES & ATTRIBUTION
+-----------------------------------------------------------------
+
+MIT License (Practical-RIFE v4.25, FastDVDnet, PyYAML, uv [MIT option]):
+  Provided "as is", without warranty of any kind. Copyright and permission
+  notices must be preserved in copies or substantial portions of the software.
+  Official text: https://opensource.org/license/mit
+
+BSD 3-Clause License (PyTorch, NumPy):
+  Redistribution and use in source and binary forms require retaining the
+  copyright notice, conditions, and disclaimer, and prohibit using the
+  copyright holder's or contributors' names for endorsement without consent.
+  Official text: https://opensource.org/license/bsd-3-clause
+
+Apache License 2.0 (uv [Apache-2.0 option]):
+  Licensed under the Apache License, Version 2.0; provided "as is" without
+  warranties or conditions of any kind.
+  Official text: https://www.apache.org/licenses/LICENSE-2.0
+
+GPLv2 Bootloader Exception (PyInstaller):
+  The PyInstaller bootloader is distributed under GPLv2 with a special
+  exception permitting its use to build and distribute applications under
+  the author's own license terms.
+
+FFmpeg / ExifTool Standalone Subprocess Notice:
+  FFmpeg, FFprobe, and ExifTool are executed strictly as independent external
+  programs via OS process invocation. Users may replace these binaries with
+  compatible builds at any time; source code for FFmpeg is available at
+  https://ffmpeg.org/download.html and for ExifTool at https://exiftool.org/.
+
+-----------------------------------------------------------------
+3. INSTALLED RUNTIME PACKAGE LICENSE FILES
+-----------------------------------------------------------------
+"""
+
+
+def _read_dist_license_text(dist_name, max_chars=24000):
+    try:
+        dist = importlib.metadata.distribution(dist_name)
+    except Exception:
+        return None
+    ver = getattr(dist, "version", "?")
+    files = list(dist.files or [])
+    lic_files = [
+        f for f in files
+        if any(tok in f.name.lower() for tok in ("license", "copying", "notice"))
+        and "dist-info" in str(f).replace("\\", "/")
+    ]
+    if not lic_files:
+        return f"[{dist_name} {ver}] (No bundled license file found in dist-info.)"
+    chunks = [f"=== {dist_name} {ver} ==="]
+    total = 0
+    for f in sorted(lic_files, key=lambda p: p.name.lower())[:3]:
+        try:
+            full = dist.locate_file(f)
+            with open(full, "r", encoding="utf-8", errors="replace") as fh:
+                txt = fh.read(max(0, max_chars - total)).strip()
+            if txt:
+                chunks.append(f"--- {f.name} ---\n{txt}")
+                total += len(txt)
+            if total >= max_chars:
+                chunks.append("... (truncated; see official LICENSE URL above)")
+                break
+        except OSError:
+            continue
+    return "\n\n".join(chunks)
+
+
+def build_licenses_text():
+    parts = [LICENSES_SUMMARY.strip()]
+    for pkg in ("torch", "numpy", "PyYAML", "pyinstaller"):
+        block = _read_dist_license_text(pkg)
+        if block:
+            parts.append(block)
+    return "\n\n".join(parts) + "\n"
 
 
 def _fmt_size(nbytes):
@@ -107,19 +299,77 @@ def _decode_preview_rgb(path, max_w=2400, max_h=1200, is_video=False):
         return rgb, orig_w, orig_h
 
 
-def _read_mp4_type_serial(path):
+def _parse_rate_str(rate_str):
+    if not rate_str or "/" not in str(rate_str):
+        try:
+            v = float(rate_str)
+            return v if v > 0 else None
+        except Exception:
+            return None
+    try:
+        num, den = map(int, str(rate_str).split("/", 1))
+        if num > 0 and den > 0:
+            return num / float(den)
+    except Exception:
+        pass
+    return None
+
+
+def _fmt_fps(fps_val):
+    if fps_val is None or fps_val <= 0:
+        return "—"
+    if abs(fps_val - round(fps_val)) < 0.02:
+        return f"{int(round(fps_val))}"
+    return f"{fps_val:.2f}"
+
+
+def _probe_mp4_meta(path):
+    """Return (ftype, serial, fps_val, fps_str, is_raw) for an MP4/MOV file."""
     from vuze_cuda_render import extract_vuze_atoms
+
     try:
         atoms = extract_vuze_atoms(path)
     except Exception:
-        return "MP4", ""
+        atoms = {}
     scfg = atoms.get("scfg", b"").decode("ascii", errors="ignore").strip()
     serial = atoms.get("slno", b"").decode("ascii", errors="ignore").strip()
-    if scfg == "360":
-        return "2D 360 MP4", serial
-    if scfg == "180":
-        return "3D 180 MP4", serial
-    return "MP4", serial
+    has_cali = bool(atoms.get("cali"))
+
+    n_streams = 0
+    fps_val = None
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v",
+            "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+            "-of", "json",
+            path,
+        ]
+        data = json.loads(subprocess.check_output(cmd, text=True, timeout=10))
+        streams = data.get("streams", [])
+        n_streams = len(streams)
+        if streams:
+            s0 = streams[0]
+            fps_val = _parse_rate_str(s0.get("avg_frame_rate")) or _parse_rate_str(s0.get("r_frame_rate"))
+    except Exception:
+        pass
+
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if has_cali and n_streams >= 2 and scfg in ("180", "360"):
+        ftype = "2D 360 MP4" if scfg == "360" else "3D 180 MP4"
+        is_raw = True
+    elif atoms.get("bmdt") or atoms.get("slno") or atoms.get("vdoc") or RE_RENDERED_MP4_STEM.search(stem):
+        ftype = "Rendered MP4"
+        is_raw = False
+    else:
+        ftype = "Other MP4"
+        is_raw = False
+    return ftype, serial, fps_val, _fmt_fps(fps_val), is_raw
+
+
+def _read_mp4_type_serial(path):
+    ftype, serial, _fps_val, _fps_str, _is_raw = _probe_mp4_meta(path)
+    return ftype, serial
 
 
 class _QueueLogStream:
@@ -201,7 +451,12 @@ class VuzeApp:
         self.show_fix_var = tk.BooleanVar(value=True)
         self.interp_var = tk.BooleanVar(value=False)
         self.rife_downloading = False
+        self.ai_denoise_var = tk.BooleanVar(value=False)
+        self.fastdvd_downloading = False
+        self.ai_map_data = None
+        self.sort_col = "name"
         self.marker_ids = []
+        self._info_win = None
 
         self._build_style()
         self._build_layout()
@@ -226,13 +481,15 @@ class VuzeApp:
         top.pack(fill=tk.X)
 
         ttk.Button(top, text="OPEN DIR", width=11, command=self._choose_open_dir).pack(side=tk.LEFT)
-        self.lbl_open_dir = ttk.Label(top, text="(not selected)", foreground="#444444", width=28, anchor=tk.W)
-        self.lbl_open_dir.pack(side=tk.LEFT, padx=(6, 12))
+        self.lbl_open_dir = ttk.Label(top, text="(not selected)", foreground="#444444", width=22, anchor=tk.W)
+        self.lbl_open_dir.pack(side=tk.LEFT, padx=(6, 10))
 
         ttk.Button(top, text="SAVE DIR", width=11, command=self._choose_save_dir).pack(side=tk.LEFT)
-        self.lbl_save_dir = ttk.Label(top, text="(save to OPEN DIR)", foreground="#444444", width=22, anchor=tk.W)
-        self.lbl_save_dir.pack(side=tk.LEFT, padx=(6, 12))
+        self.lbl_save_dir = ttk.Label(top, text="(save to OPEN DIR)", foreground="#444444", width=18, anchor=tk.W)
+        self.lbl_save_dir.pack(side=tk.LEFT, padx=(6, 10))
 
+        self.btn_info = ttk.Button(top, text="INFO", width=7, command=self._show_info_dialog)
+        self.btn_info.pack(side=tk.RIGHT, padx=(6, 0))
         self.btn_stop = ttk.Button(top, text="STOP", width=9, command=self._stop_convert, state=tk.DISABLED)
         self.btn_stop.pack(side=tk.RIGHT, padx=(6, 0))
         self.btn_convert = ttk.Button(top, text="CONVERT", width=12, style="Accent.TButton", command=self._start_convert)
@@ -244,7 +501,15 @@ class VuzeApp:
             variable=self.interp_var,
             command=self._on_toggle_interp,
         )
-        self.chk_interp.pack(side=tk.RIGHT, padx=(0, 12))
+        self.chk_interp.pack(side=tk.RIGHT, padx=(0, 10))
+        ai_dn_label = "AI Denoise" if is_fastdvdnet_model_installed() else "Enable AI Denoise"
+        self.chk_ai_denoise = ttk.Checkbutton(
+            top,
+            text=ai_dn_label,
+            variable=self.ai_denoise_var,
+            command=self._on_toggle_ai_denoise,
+        )
+        self.chk_ai_denoise.pack(side=tk.RIGHT, padx=(0, 10))
 
         # Center split pane
         paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -254,21 +519,20 @@ class VuzeApp:
         left = ttk.Frame(paned, padding=(0, 0, 4, 0))
         paned.add(left, weight=5)
 
-        cols = ("name", "type", "fix", "size", "date", "status")
+        cols = tuple(c for c, _ in COL_HEADERS)
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="extended")
-        self.tree.heading("name", text="Name")
-        self.tree.heading("type", text="Type")
-        self.tree.heading("fix", text="Fix")
-        self.tree.heading("size", text="Size")
-        self.tree.heading("date", text="Date")
-        self.tree.heading("status", text="Status")
+        for col, title in COL_HEADERS:
+            hdr_txt = f"{title} ▲" if col == self.sort_col else title
+            self.tree.heading(col, text=hdr_txt, command=lambda c=col: self._sort_by_column(c))
 
-        self.tree.column("name", width=210, minwidth=120, anchor=tk.W)
+        self.tree.column("name", width=115, minwidth=80, anchor=tk.W)
         self.tree.column("type", width=92, minwidth=74, anchor=tk.CENTER, stretch=False)
-        self.tree.column("fix", width=62, minwidth=50, anchor=tk.CENTER, stretch=False)
-        self.tree.column("size", width=76, minwidth=62, anchor=tk.E, stretch=False)
-        self.tree.column("date", width=112, minwidth=98, anchor=tk.CENTER, stretch=False)
-        self.tree.column("status", width=86, minwidth=70, anchor=tk.CENTER, stretch=False)
+        self.tree.column("fps", width=52, minwidth=44, anchor=tk.CENTER, stretch=False)
+        self.tree.column("fix", width=56, minwidth=46, anchor=tk.CENTER, stretch=False)
+        self.tree.column("size", width=74, minwidth=60, anchor=tk.E, stretch=False)
+        self.tree.column("date", width=108, minwidth=94, anchor=tk.CENTER, stretch=False)
+        self.tree.column("status", width=108, minwidth=86, anchor=tk.CENTER, stretch=False)
+        self.tree.tag_configure("non_raw", foreground="#9a9a9a")
 
         ysb = ttk.Scrollbar(left, orient=tk.VERTICAL, command=self.tree.yview)
         xsb = ttk.Scrollbar(left, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -339,6 +603,16 @@ class VuzeApp:
         self.canvas.bind("<Button-4>", lambda e: self._on_canvas_wheel_step(e, 1.25))
         self.canvas.bind("<Button-5>", lambda e: self._on_canvas_wheel_step(e, 1.0 / 1.25))
         self.canvas.bind("<Configure>", self._on_canvas_configure)
+
+        # Collapsible AI Denoise timeline strip (live during CONVERT or from MP4 bmdt rtype=10)
+        self.ai_map_frame = ttk.Frame(right, padding=(0, 4, 0, 0))
+        self.lbl_ai_map = ttk.Label(self.ai_map_frame, text="", font=("Segoe UI", 8), foreground="#225577", anchor=tk.W)
+        self.lbl_ai_map.pack(fill=tk.X)
+        self.ai_map_canvas = tk.Canvas(
+            self.ai_map_frame, height=14, bg="#262626", highlightthickness=1, highlightbackground="#444444"
+        )
+        self.ai_map_canvas.pack(fill=tk.X, pady=(2, 0))
+        self.ai_map_canvas.bind("<Configure>", self._draw_ai_map)
 
         # Bottom panel: progress + log
         bot = ttk.Frame(self.root, padding=(8, 4, 8, 8))
@@ -424,20 +698,27 @@ class VuzeApp:
             size_str = _fmt_size(st.st_size)
             date_str = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
             init_type = "JPG" if ext in (".jpg", ".jpeg") else "MP4"
-            iid = self.tree.insert("", tk.END, values=(name, init_type, "", size_str, date_str, ""))
+            iid = self.tree.insert("", tk.END, values=(name, init_type, "—", "", size_str, date_str, ""))
             self.items[iid] = {
                 "path": full,
                 "name": name,
                 "ext": ext,
                 "ftype": init_type,
+                "fps_val": None,
+                "fps_str": "—",
                 "serial": "",
                 "fix": "",
+                "fix_cnt": 0,
+                "is_raw": True,
+                "size_bytes": int(st.st_size),
                 "size_str": size_str,
+                "mtime": float(st.st_mtime),
                 "date_str": date_str,
                 "status": "",
             }
             entries.append((iid, full, ext))
 
+        self._update_column_headers()
         self._update_count()
         self._append_log(f"OPEN DIR: {self.open_dir} ({len(entries)} files)")
 
@@ -462,21 +743,67 @@ class VuzeApp:
                 meta = meta_map.get(key, {})
                 img_w = meta.get("ImageWidth") or 0
                 is_360 = detect_jpg_is_360(meta, img_w)
-                ftype = "2D 360 JPG" if is_360 else "3D 180 JPG"
                 serial = str(meta.get("Slno") or meta.get("SerialNumber") or "").strip()
-                self.ui_queue.put(("meta", (gen, iid, ftype, serial)))
+                has_vuze = bool(meta.get("Scfg") or meta.get("Slno"))
+                stem = os.path.splitext(os.path.basename(p))[0]
+                stitched_val = str(meta.get("Stitched") or "").strip().lower()
+                is_rendered = (stitched_val in ("true", "1")) or bool(RE_RENDERED_JPG_STEM.search(stem))
+                if has_vuze and not is_rendered:
+                    ftype = "2D 360 JPG" if is_360 else "3D 180 JPG"
+                    is_raw = True
+                elif is_rendered and (has_vuze or stitched_val in ("true", "1")):
+                    ftype = "Rendered JPG"
+                    is_raw = False
+                else:
+                    ftype = "Other JPG"
+                    is_raw = False
+                self.ui_queue.put(("meta", (gen, iid, ftype, serial, None, "—", is_raw)))
 
         for iid, p in mp4_entries:
             if gen != self.scan_gen:
                 return
-            ftype, serial = _read_mp4_type_serial(p)
-            self.ui_queue.put(("meta", (gen, iid, ftype, serial)))
+            ftype, serial, fps_val, fps_str, is_raw = _probe_mp4_meta(p)
+            self.ui_queue.put(("meta", (gen, iid, ftype, serial, fps_val, fps_str, is_raw)))
+
+    def _update_column_headers(self):
+        for col, title in COL_HEADERS:
+            hdr_txt = f"{title} ▲" if col == self.sort_col else title
+            self.tree.heading(col, text=hdr_txt)
+
+    def _sort_key(self, iid, col):
+        info = self.items[iid]
+        if col == "name":
+            return info["name"].lower()
+        if col == "type":
+            return info["ftype"].lower()
+        if col == "fps":
+            return (0, info["fps_val"]) if info["fps_val"] is not None else (1, 0.0)
+        if col == "fix":
+            return (0, info["fix_cnt"]) if info["is_raw"] else (1, 0)
+        if col == "size":
+            return info["size_bytes"]
+        if col == "date":
+            return info["mtime"]
+        if col == "status":
+            return info["status"].lower()
+        return info["name"].lower()
+
+    def _sort_by_column(self, col):
+        self.sort_col = col
+        self._update_column_headers()
+        all_ids = list(self.tree.get_children(""))
+        all_ids.sort(key=lambda iid: (self._sort_key(iid, col), self.items[iid]["name"].lower()))
+        for pos, iid in enumerate(all_ids):
+            self.tree.move(iid, "", pos)
 
     def _set_all_selected(self, state):
-        all_ids = self.tree.get_children()
+        all_ids = list(self.tree.get_children(""))
         if state:
+            raw_ids = [iid for iid in all_ids if iid in self.items and self.items[iid]["is_raw"]]
             if all_ids:
-                self.tree.selection_set(all_ids)
+                self.tree.selection_remove(all_ids)
+            if raw_ids:
+                self.tree.selection_set(raw_ids)
         else:
             if all_ids:
                 self.tree.selection_remove(all_ids)
@@ -490,7 +817,12 @@ class VuzeApp:
         info = self.items.get(iid)
         if not info:
             return
-        self.tree.item(iid, values=(info["name"], info["ftype"], info["fix"], info["size_str"], info["date_str"], info["status"]))
+        tags = () if info["is_raw"] else ("non_raw",)
+        self.tree.item(
+            iid,
+            values=(info["name"], info["ftype"], info["fps_str"], info["fix"], info["size_str"], info["date_str"], info["status"]),
+            tags=tags,
+        )
 
     def _fix_flag_text(self, serial):
         cnt = get_defect_count(serial)
@@ -502,15 +834,24 @@ class VuzeApp:
 
     def _refresh_all_fix_flags(self):
         for iid, info in self.items.items():
+            if not info["is_raw"]:
+                info["fix"] = "—"
+                info["fix_cnt"] = 0
+                self._refresh_row(iid)
+                continue
             if info["ftype"] in ("JPG", "MP4") and not info["serial"]:
                 continue
+            cnt = get_defect_count(info["serial"])
+            info["fix_cnt"] = cnt
             info["fix"] = self._fix_flag_text(info["serial"])
             self._refresh_row(iid)
 
     def _update_count(self):
-        total = len(self.items)
-        sel_cnt = len(self.tree.selection())
-        self.lbl_count.configure(text=f"Selected: {sel_cnt} / {total}")
+        raw_total = sum(1 for info in self.items.values() if info["is_raw"])
+        non_raw_cnt = len(self.items) - raw_total
+        sel_raw = sum(1 for iid in self.tree.selection() if iid in self.items and self.items[iid]["is_raw"])
+        extra = f" ({non_raw_cnt} non-raw)" if non_raw_cnt > 0 else ""
+        self.lbl_count.configure(text=f"Selected: {sel_raw} / {raw_total}{extra}")
 
     def _on_tree_double_click(self, event):
         region = self.tree.identify_region(event.x, event.y)
@@ -542,6 +883,69 @@ class VuzeApp:
             self.lbl_profile_info.configure(text=txt, foreground="#666666")
             self.btn_save_spot.configure(text="Save Fix")
             self.btn_delete_spot.configure(state=tk.DISABLED)
+
+    def _set_ai_map(self, data):
+        self.ai_map_data = data
+        if not data or not data.get("samples"):
+            self.ai_map_frame.pack_forget()
+            return
+        if not self.ai_map_frame.winfo_ismapped():
+            self.ai_map_frame.pack(fill=tk.X)
+        active = int(data.get("active", 0))
+        total = max(int(data.get("total", len(data["samples"]))), 1)
+        avg_s = float(data.get("avg_sigma", 0.0))
+        pct = (100.0 * active) / total
+        is_live = bool(data.get("live", False))
+        prefix = "AI Denoise (live)" if is_live else "AI Denoise map"
+        if active > 0:
+            self.lbl_ai_map.configure(
+                text=f"{prefix}: {active}/{total} frames ({pct:.0f}%, avg σ={avg_s:.1f}) — gray=bright/skip, blue=AI active",
+                foreground="#0b6699",
+            )
+        else:
+            self.lbl_ai_map.configure(
+                text=f"{prefix}: 0/{total} frames (0% — bright/clean, skipped) — gray=skip, blue=AI active",
+                foreground="#666666",
+            )
+        self._draw_ai_map()
+
+    def _draw_ai_map(self, _event=None):
+        self.ai_map_canvas.delete("all")
+        data = self.ai_map_data
+        if not data or not data.get("samples"):
+            return
+        samples = data["samples"]
+        expected = max(int(data.get("expected_total") or len(samples)), len(samples), 1)
+        cw = self.ai_map_canvas.winfo_width()
+        ch = self.ai_map_canvas.winfo_height()
+        if cw < 10:
+            cw = 480
+        if ch < 6:
+            ch = 14
+        n_bins = max(1, min(cw, 240))
+        self.ai_map_canvas.create_rectangle(0, 0, cw, ch, fill="#262626", outline="")
+        for b in range(n_bins):
+            i0 = int((b * expected) / n_bins)
+            i1 = max(i0 + 1, int(((b + 1) * expected) / n_bins))
+            if i0 >= len(samples):
+                break
+            seg = samples[i0:min(i1, len(samples))]
+            if not seg:
+                continue
+            max_a = max(a for _, a in seg)
+            if max_a <= 0.01:
+                color = "#666666"
+            else:
+                avg_int = sum(min(1.0, (s / 9.5) * a) for s, a in seg) / len(seg)
+                t = max(0.0, min(1.0, avg_int))
+                # Blend cyan (#4cc9f0) -> deep blue (#0066aa)
+                r = int(round(76 + (0 - 76) * t))
+                g = int(round(201 + (102 - 201) * t))
+                bl = int(round(240 + (170 - 240) * t))
+                color = f"#{r:02x}{g:02x}{bl:02x}"
+            x0 = int((b * cw) / n_bins)
+            x1 = max(x0 + 1, int(((b + 1) * cw) / n_bins))
+            self.ai_map_canvas.create_rectangle(x0, 0, x1, ch, fill=color, outline="")
 
     def _open_selected(self):
         sel = self.tree.selection()
@@ -586,17 +990,18 @@ class VuzeApp:
                     if not ser or ft in ("", "MP4"):
                         ft, ser = _read_mp4_type_serial(path)
                     is_360 = (ft == "2D 360 MP4")
+                ai_map = read_mp4_ai_denoise_map(path) if is_video else None
                 fix_pts = compute_saved_fix_preview_points(
                     path, ser, orig_w, orig_h, is_video=is_video, is_360=is_360, jpg_meta=meta
                 )
-                self.ui_queue.put(("preview_ok", (path, rgb_np, orig_w, orig_h, ft, ser, is_360, is_video, fix_pts)))
+                self.ui_queue.put(("preview_ok", (path, rgb_np, orig_w, orig_h, ft, ser, is_360, is_video, fix_pts, ai_map)))
             except Exception as e:
                 self.ui_queue.put(("preview_err", (path, str(e))))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _display_preview(self, data):
-        path, rgb_np, orig_w, orig_h, ft, ser, is_360, is_video, fix_pts = data
+        path, rgb_np, orig_w, orig_h, ft, ser, is_360, is_video, fix_pts, ai_map = data
         self.preview_path = path
         self.preview_ftype = ft
         self.preview_serial = ser
@@ -616,13 +1021,17 @@ class VuzeApp:
 
         self._render_canvas()
         self._update_profile_ui()
+        self._set_ai_map(ai_map)
 
-        if not is_video and not is_360:
+        if not is_video and not is_360 and ft == "3D 180 JPG":
             self.btn_spot_mode.configure(state=tk.NORMAL, text="Mark Lens Damage")
             self.lbl_spot_info.configure(text="Click 'Mark Lens Damage' to mark the damage center (keep spots minimal — compute intensive).")
-        elif not is_video and is_360:
+        elif not is_video and ft == "2D 360 JPG":
             self.btn_spot_mode.configure(state=tk.NORMAL, text="Mark Lens Damage")
             self.lbl_spot_info.configure(text="360° JPG: calibrate Lens Damage Fix on a 3D 180° JPG.")
+        elif not is_video:
+            self.btn_spot_mode.configure(state=tk.DISABLED, text="Mark Lens Damage")
+            self.lbl_spot_info.configure(text=f"{ft}: view-only preview (not a raw Vuze XR JPG).")
         else:
             self.btn_spot_mode.configure(state=tk.DISABLED, text="Mark Lens Damage")
             self.lbl_spot_info.configure(text="Video preview (calibrate Lens Damage Fix on a 3D 180° JPG).")
@@ -1021,12 +1430,61 @@ class VuzeApp:
         except Exception as exc:
             self.ui_queue.put(("rife_dl_done", (False, str(exc))))
 
+    def _on_toggle_ai_denoise(self):
+        if self.worker_busy or self.rife_downloading or self.fastdvd_downloading:
+            self.ai_denoise_var.set(not self.ai_denoise_var.get())
+            return
+        if not self.ai_denoise_var.get():
+            return
+        vram_ok, _vram_gb, vram_msg = check_fastdvdnet_vram()
+        if not vram_ok:
+            self.ai_denoise_var.set(False)
+            messagebox.showwarning("Insufficient GPU VRAM", vram_msg)
+            return
+        if is_fastdvdnet_model_installed():
+            self.chk_ai_denoise.configure(text="AI Denoise")
+            return
+        ok = messagebox.askyesno(
+            "Enable AI Denoise (FastDVDnet)",
+            "AI Denoise uses FastDVDnet (MIT license) for both MP4 videos\n"
+            "(5-frame temporal) and JPG photos (spatial, safe sigma cap) —\n"
+            "automatically activating only on dark/noisy scenes\n"
+            "(lamp-proof: uses ISO + P25 luminance + dark-region FlatNoise).\n\n"
+            "Requires >= 10 GB GPU VRAM (no tiling). No filename suffix is added.\n\n"
+            "A one-time download of the model weights (~9.5 MB) into the local\n"
+            "'models\\' folder is required.\n\n"
+            "Download the FastDVDnet model and enable AI Denoise now?",
+        )
+        if not ok:
+            self.ai_denoise_var.set(False)
+            return
+
+        self.fastdvd_downloading = True
+        self._set_busy(True)
+        self.btn_stop.configure(state=tk.DISABLED)
+        self.prog_current.configure(mode="determinate", value=0)
+        self.lbl_overall.configure(text="Downloading FastDVDnet")
+        self.lbl_current.configure(text="Connecting...")
+        self._append_log("Downloading FastDVDnet AI denoise model (~9.5 MB)...")
+        threading.Thread(target=self._download_fastdvd_worker, daemon=True).start()
+
+    def _download_fastdvd_worker(self):
+        try:
+            def _prog(done, total):
+                self.ui_queue.put(("fastdvd_dl_progress", (done, total)))
+
+            path = ensure_fastdvdnet_model(progress_cb=_prog)
+            self.ui_queue.put(("fastdvd_dl_done", (True, path)))
+        except Exception as exc:
+            self.ui_queue.put(("fastdvd_dl_done", (False, str(exc))))
+
     def _set_busy(self, busy):
         self.worker_busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
         self.btn_convert.configure(state=state)
         self.btn_open_item.configure(state=state)
         self.chk_interp.configure(state=state)
+        self.chk_ai_denoise.configure(state=state)
         self.btn_stop.configure(state=tk.NORMAL if busy else tk.DISABLED)
         if busy:
             self.btn_spot_mode.configure(state=tk.DISABLED)
@@ -1048,9 +1506,17 @@ class VuzeApp:
     def _start_convert(self):
         if self.worker_busy:
             return
-        selected = [(iid, self.items[iid]) for iid in self.tree.selection() if iid in self.items]
+        selected_all = [(iid, self.items[iid]) for iid in self.tree.selection() if iid in self.items]
+        if not selected_all:
+            messagebox.showinfo("No Files Selected", "Select one or more raw Vuze XR files in the list (Shift / Ctrl) to run CONVERT.")
+            return
+        selected = [(iid, info) for iid, info in selected_all if info["is_raw"]]
         if not selected:
-            messagebox.showinfo("No Files Selected", "Select one or more files in the list (Shift / Ctrl) to run CONVERT.")
+            messagebox.showinfo(
+                "No Raw Vuze XR Files Selected",
+                "Grayed-out rows are already rendered or non-Vuze files and cannot be converted.\n"
+                "You can still inspect them with OPEN.",
+            )
             return
 
         out_dir = self.save_dir or self.open_dir
@@ -1060,16 +1526,26 @@ class VuzeApp:
         os.makedirs(out_dir, exist_ok=True)
 
         use_interp = bool(self.interp_var.get())
+        use_ai_denoise = bool(self.ai_denoise_var.get())
         self.cancel_event.clear()
         self._set_busy(True)
         self.prog_overall.configure(value=0)
         self.prog_current.configure(mode="determinate", value=0)
-        fps_note = ", 2x FPS (RIFE v4.25)" if use_interp else ""
-        self._append_log(f"--- Starting conversion ({len(selected)} files -> {out_dir}{fps_note}) ---")
+        extras = []
+        if use_ai_denoise:
+            extras.append("AI Denoise (FastDVDnet)")
+        if use_interp:
+            extras.append("2x FPS (RIFE v4.25)")
+        extra_note = (", " + ", ".join(extras)) if extras else ""
+        self._append_log(f"--- Starting conversion ({len(selected)} files -> {out_dir}{extra_note}) ---")
 
-        threading.Thread(target=self._convert_worker, args=(selected, out_dir, use_interp), daemon=True).start()
+        threading.Thread(
+            target=self._convert_worker,
+            args=(selected, out_dir, use_interp, use_ai_denoise),
+            daemon=True,
+        ).start()
 
-    def _convert_worker(self, selected, out_dir, use_interp=False):
+    def _convert_worker(self, selected, out_dir, use_interp=False, use_ai_denoise=False):
         from vuze_cuda_render import render_vuze, render_vuze_jpg, extract_vuze_atoms
 
         total = len(selected)
@@ -1091,15 +1567,32 @@ class VuzeApp:
                     cur_f, tot_f = int(m.group(1)), max(int(m.group(2)), 1)
                     frac = min(max(cur_f / tot_f, 0.0), 1.0)
                     pct = 10.0 + 88.0 * frac if _ext_is_video(ext) else 50.0
-                    self.ui_queue.put(("progress", (_pos, _total, pct, f"Overall: {_pos + 1}/{_total}", f"{_name} ({cur_f}/{tot_f})")))
+                    m_dn = RE_AI_DN_LIVE.search(line)
+                    dn_txt = f" | AI-DN {m_dn.group(1)}" if m_dn else ""
+                    self.ui_queue.put(("progress", (_pos, _total, pct, f"Overall: {_pos + 1}/{_total}", f"{_name} ({cur_f}/{tot_f}){dn_txt}")))
                 elif RE_PASS1_DONE.search(line):
                     self.ui_queue.put(("progress", (_pos, _total, 10.0, f"Overall: {_pos + 1}/{_total}", f"{_name} (Pass 1 done)")))
 
             def _ext_is_video(e):
                 return e in (".mp4", ".mov")
 
+            ai_stats = {"active": 0, "total": 0}
+
+            def _ai_cb(samples, expected_total, active, tot, avg_s, is_final):
+                ai_stats["active"] = active
+                ai_stats["total"] = tot
+                self.ui_queue.put(("ai_map", {
+                    "samples": samples,
+                    "expected_total": expected_total,
+                    "active": active,
+                    "total": tot,
+                    "avg_sigma": avg_s,
+                    "live": not is_final,
+                }))
+
             sys.stdout = _QueueLogStream(self.ui_queue, old_stdout, on_line=_on_line)
             try:
+                status_done = "Done"
                 if ext in (".jpg", ".jpeg"):
                     meta = read_jpg_metadata(inp)
                     w, _ = probe_image_size(inp)
@@ -1108,7 +1601,9 @@ class VuzeApp:
                     if os.path.normcase(os.path.abspath(out_path)) == os.path.normcase(os.path.abspath(inp)):
                         out_path = os.path.join(out_dir, stem + "_out" + suffix)
                     self.ui_queue.put(("progress", (pos, total, 25.0, f"Overall: {pos + 1}/{total}", info["name"])))
-                    render_vuze_jpg(inp, out_path)
+                    jpg_res = render_vuze_jpg(inp, out_path, ai_denoise=use_ai_denoise)
+                    if use_ai_denoise and isinstance(jpg_res, dict):
+                        status_done = "Done (AI)" if jpg_res.get("ai_denoise_used") else "Done (AI 0%)"
                 else:
                     try:
                         scfg = extract_vuze_atoms(inp).get("scfg", b"180").decode("ascii", errors="ignore").strip()
@@ -1117,10 +1612,19 @@ class VuzeApp:
                     fps_tag = "_60fps" if use_interp else ""
                     suffix = f"_360{fps_tag}_hevc.mp4" if scfg == "360" else f"_180_SBS{fps_tag}_hevc.mp4"
                     out_path = os.path.join(out_dir, stem + suffix)
-                    render_vuze(inp, out_path, interp=use_interp, cancel_event=self.cancel_event)
+                    render_vuze(
+                        inp, out_path,
+                        interp=use_interp,
+                        ai_denoise=use_ai_denoise,
+                        ai_denoise_cb=(_ai_cb if use_ai_denoise else None),
+                        cancel_event=self.cancel_event,
+                    )
+                    if use_ai_denoise and ai_stats["total"] > 0:
+                        pct_ai = int(round((100.0 * ai_stats["active"]) / ai_stats["total"]))
+                        status_done = f"Done (AI {pct_ai}%)"
 
                 done_ok += 1
-                self.ui_queue.put(("row_status", (iid, "Done")))
+                self.ui_queue.put(("row_status", (iid, status_done)))
                 self.ui_queue.put(("progress", (pos + 1, total, 100.0, f"Overall: {pos + 1}/{total}", f"{info['name']} done")))
             except InterruptedError:
                 self.ui_queue.put(("row_status", (iid, "Stopped")))
@@ -1152,12 +1656,25 @@ class VuzeApp:
                 if kind == "log":
                     self._append_log(payload)
                 elif kind == "meta":
-                    gen, iid, ftype, serial = payload
+                    gen, iid, ftype, serial, fps_val, fps_str, is_raw = payload
                     if gen == self.scan_gen and iid in self.items:
-                        self.items[iid]["ftype"] = ftype
-                        self.items[iid]["serial"] = serial
-                        self.items[iid]["fix"] = self._fix_flag_text(serial)
+                        info = self.items[iid]
+                        info["ftype"] = ftype
+                        info["serial"] = serial
+                        info["fps_val"] = fps_val
+                        info["fps_str"] = fps_str
+                        info["is_raw"] = bool(is_raw)
+                        if is_raw:
+                            cnt = get_defect_count(serial)
+                            info["fix_cnt"] = cnt
+                            info["fix"] = self._fix_flag_text(serial)
+                        else:
+                            info["fix_cnt"] = 0
+                            info["fix"] = "—"
+                            if iid in self.tree.selection():
+                                self.tree.selection_remove(iid)
                         self._refresh_row(iid)
+                        self._update_count()
                 elif kind == "preview_ok":
                     self._display_preview(payload)
                 elif kind == "preview_err":
@@ -1169,6 +1686,8 @@ class VuzeApp:
                     if iid in self.items:
                         self.items[iid]["status"] = status
                         self._refresh_row(iid)
+                elif kind == "ai_map":
+                    self._set_ai_map(payload)
                 elif kind == "progress":
                     done_cnt, total, cur_pct, overall_txt, cur_txt = payload
                     self.prog_current.configure(mode="determinate", value=cur_pct)
@@ -1244,6 +1763,34 @@ class VuzeApp:
                         self.lbl_current.configure(text="Current: —")
                         self._append_log(f"RIFE v4.25 download failed: {info}")
                         messagebox.showerror("Download Failed", f"Could not download RIFE v4.25 model:\n\n{info}")
+                elif kind == "fastdvd_dl_progress":
+                    done, total = payload
+                    if total > 0:
+                        pct = min(100.0, (done / total) * 100.0)
+                        txt = f"{done / 1048576.0:.1f} / {total / 1048576.0:.1f} MB ({pct:.0f}%)"
+                    else:
+                        pct = 0.0
+                        txt = f"{done / 1048576.0:.1f} MB"
+                    self.prog_current.configure(mode="determinate", value=pct)
+                    self.lbl_current.configure(text=txt)
+                elif kind == "fastdvd_dl_done":
+                    ok, info = payload
+                    self.fastdvd_downloading = False
+                    self._set_busy(False)
+                    self.prog_current.configure(mode="determinate", value=0)
+                    if ok:
+                        self.chk_ai_denoise.configure(text="AI Denoise")
+                        self.ai_denoise_var.set(True)
+                        self.lbl_overall.configure(text="Overall: Ready")
+                        self.lbl_current.configure(text="Current: —")
+                        self._append_log(f"FastDVDnet model ready: {info}")
+                    else:
+                        self.ai_denoise_var.set(False)
+                        self.chk_ai_denoise.configure(text="Enable AI Denoise")
+                        self.lbl_overall.configure(text="Overall: Ready")
+                        self.lbl_current.configure(text="Current: —")
+                        self._append_log(f"FastDVDnet download failed: {info}")
+                        messagebox.showerror("Download Failed", f"Could not download FastDVDnet model:\n\n{info}")
                 elif kind == "convert_done":
                     done_ok, total, cancelled = payload
                     self._set_busy(False)
@@ -1257,6 +1804,96 @@ class VuzeApp:
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
+
+    def _show_info_dialog(self):
+        if self._info_win is not None:
+            try:
+                if self._info_win.winfo_exists():
+                    self._info_win.deiconify()
+                    self._info_win.lift()
+                    self._info_win.focus_force()
+                    return
+            except tk.TclError:
+                self._info_win = None
+
+        win = tk.Toplevel(self.root)
+        self._info_win = win
+        win.title("About & Licenses — Vuze XR CUDA Render")
+        win.geometry("760x560")
+        win.minsize(560, 400)
+        win.transient(self.root)
+
+        def _close(_evt=None):
+            self._info_win = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.bind("<Escape>", _close)
+
+        hdr = ttk.Frame(win, padding=(12, 10, 12, 6))
+        hdr.pack(fill=tk.X)
+        ttk.Label(hdr, text="Vuze XR CUDA Render", font=("Segoe UI", 12, "bold")).pack(anchor=tk.W)
+        ttk.Label(
+            hdr,
+            text="GPU-accelerated processor, stabilizer & stereo lens-damage repair for Vuze XR 3D 180° SBS / 2D 360°",
+            foreground="#444444",
+        ).pack(anchor=tk.W, pady=(1, 2))
+        ttk.Label(
+            hdr,
+            text="Created by Gabor Horvath (Prelimutens)  •  with Google Antigravity AI",
+            foreground="#333333",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor=tk.W, pady=(2, 2))
+
+        link_lbl = tk.Label(
+            hdr, text=GITHUB_REPO_URL, fg="#0b57d0", cursor="hand2", font=("Segoe UI", 9, "underline"),
+        )
+        link_lbl.pack(anchor=tk.W)
+        link_lbl.bind("<Button-1>", lambda _e: webbrowser.open(GITHUB_REPO_URL))
+
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        rife_st = "Installed" if is_rife_model_installed() else "Not downloaded"
+        fd_st = "Installed" if is_fastdvdnet_model_installed() else "Not downloaded"
+        ttk.Label(
+            hdr,
+            text=f"Python {py_ver}  |  RIFE v4.25: {rife_st}  |  FastDVDnet: {fd_st}",
+            foreground="#555555",
+            font=("Segoe UI", 8),
+        ).pack(anchor=tk.W, pady=(4, 0))
+
+        body = ttk.Frame(win, padding=(12, 4, 12, 6))
+        body.pack(fill=tk.BOTH, expand=True)
+
+        full_text = build_licenses_text()
+        txt = tk.Text(
+            body, wrap=tk.WORD, font=("Consolas", 9),
+            bg="#fafafa", fg="#1f1f1f", relief=tk.SOLID, borderwidth=1,
+            padx=8, pady=8,
+        )
+        sb = ttk.Scrollbar(body, orient=tk.VERTICAL, command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.insert("1.0", full_text)
+        txt.configure(state=tk.DISABLED)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        foot = ttk.Frame(win, padding=(12, 4, 12, 10))
+        foot.pack(fill=tk.X)
+        lbl_copied = ttk.Label(foot, text="", foreground="#1a7f37")
+        lbl_copied.pack(side=tk.LEFT)
+
+        def _copy_all():
+            win.clipboard_clear()
+            win.clipboard_append(full_text)
+            lbl_copied.configure(text="Copied to clipboard")
+            win.after(2000, lambda: lbl_copied.winfo_exists() and lbl_copied.configure(text=""))
+
+        ttk.Button(foot, text="Close", width=10, command=_close).pack(side=tk.RIGHT)
+        ttk.Button(foot, text="Open GitHub", width=13, command=lambda: webbrowser.open(GITHUB_REPO_URL)).pack(side=tk.RIGHT, padx=(0, 6))
+        ttk.Button(foot, text="Copy All", width=10, command=_copy_all).pack(side=tk.RIGHT, padx=(0, 6))
 
     def _on_close(self):
         if self.worker_busy:

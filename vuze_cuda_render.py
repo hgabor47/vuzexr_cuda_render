@@ -158,7 +158,8 @@ def _parse_bmdt_imu_fallback(bmdt_bytes): # heurisztikus 0x22 IMU keresés (nem 
 def parse_bmdt(bmdt_bytes): # bájtpontos TLV parser a Vuze XR bmdt atomhoz (IMU, ISO, shutter, WB, hőmérséklet)
     ts_list, gyro_list, acc_list = [], [], []
     isos, shutters, temps = [], [], []
-    cam_ts_list, cam_shut_ms_list = [], []
+    cam_ts_list, cam_shut_ms_list, cam_iso_list = [], [], []
+    ai_dn_ts_list, ai_dn_sigma_list, ai_dn_alpha_list = [], [], []
     cam_frames = 0
     last_ts = -1
     last_cam_ts = -1
@@ -196,11 +197,18 @@ def parse_bmdt(bmdt_bytes): # bájtpontos TLV parser a Vuze XR bmdt atomhoz (IMU
                 if math.isfinite(shut) and shut > 0.0 and ts_f > last_cam_ts:
                     cam_ts_list.append(ts_f * 1e-6)
                     cam_shut_ms_list.append(shut * 1000.0)
+                    cam_iso_list.append(float(iso) if iso > 0 else 0.0)
                     last_cam_ts = ts_f
         elif rtype == 3 and length >= 14: # 1 Hz kamera homerseklet
             ts_t, temp = struct.unpack_from("<Qf", bmdt_bytes, pos + 4)
             if math.isfinite(temp):
                 temps.append(temp)
+        elif rtype == 10 and length >= 18: # 30 Hz FastDVDnet AI denoise log (ts_us, sigma, alpha)
+            ts_d, sig_d, alp_d = struct.unpack_from("<Q2f", bmdt_bytes, pos + 4)
+            if ts_d < 10**12 and math.isfinite(sig_d) and math.isfinite(alp_d):
+                ai_dn_ts_list.append(ts_d * 1e-6)
+                ai_dn_sigma_list.append(float(sig_d))
+                ai_dn_alpha_list.append(float(alp_d))
         pos = rec_end
 
     if len(ts_list) < 2:
@@ -242,10 +250,16 @@ def parse_bmdt(bmdt_bytes): # bájtpontos TLV parser a Vuze XR bmdt atomhoz (IMU
         "cam_frames": cam_frames,
         "cam_t": np.array(cam_ts_list, dtype=np.float64) if cam_ts_list else None,
         "cam_shutter_ms": np.array(cam_shut_ms_list, dtype=np.float64) if cam_shut_ms_list else None,
+        "cam_iso": np.array(cam_iso_list, dtype=np.float64) if cam_iso_list else None,
+        "ai_denoise": (
+            np.column_stack([ai_dn_ts_list, ai_dn_sigma_list, ai_dn_alpha_list])
+            if ai_dn_ts_list
+            else None
+        ),
     }
 
 
-def build_stabilized_bmdt(raw_bmdt_bytes, bmdt_info, stab_mats, n_frames, fps, imu_map="-y,x,z"):
+def build_stabilized_bmdt(raw_bmdt_bytes, bmdt_info, stab_mats, n_frames, fps, imu_map="-y,x,z", ai_denoise_log=None):
     """
     Build a Vuze XR-compatible moov/udta/bmdt payload for stabilized output MP4:
     - Keeps valid rtype=2 (30 Hz ISO, shutter, fper, camera AWB wr/wg/wb) verbatim.
@@ -317,12 +331,19 @@ def build_stabilized_bmdt(raw_bmdt_bytes, bmdt_info, stab_mats, n_frames, fps, i
             rec = struct.pack("<HBBQ6f", 34, 0, 0, ts_us, ax, ay, az, 0.0, 0.0, 0.0)
             records.append((ts_us, 0, rec))
 
+    if ai_denoise_log and fps > 0:
+        t0_dn = float(t_imu[0]) if (t_imu is not None and len(t_imu) > 0) else 0.0
+        for f_idx, sig_d, alp_d in ai_denoise_log:
+            ts_us = int(round((t0_dn + int(f_idx) / float(fps)) * 1e6))
+            rec = struct.pack("<HBBQ2f", 18, 10, 0, ts_us, float(sig_d), float(alp_d))
+            records.append((ts_us, 10, rec))
+
     records.sort(key=lambda r: (r[0], r[1]))
     out_bytes = b"".join(r[2] for r in records)
     return out_bytes, g_stats
 
 
-def build_telemetry_vdoc(imu_map="-y,x,z", fps=30.0):
+def build_telemetry_vdoc(imu_map="-y,x,z", fps=30.0, has_r10=False):
     """Build self-documenting UTF-8 JSON schema for moov/udta/vdoc alongside bmdt."""
     doc = {
         "format": "VuzeXR-bmdt-TLV-stabilized-v1",
@@ -336,6 +357,8 @@ def build_telemetry_vdoc(imu_map="-y,x,z", fps=30.0):
         "other_udta_atoms": ["slno (camera serial ASCII)", "scfg (180 or 360 ASCII)"],
         "spec_url": "https://github.com/hgabor47/vuzexr_cuda_render",
     }
+    if has_r10:
+        doc["r10"] = "<Q2f (ts_us, fastdvdnet_sigma, fastdvdnet_alpha) @ ~30Hz (0 = skipped/bright)"
     return json.dumps(doc, indent=2).encode("utf-8")
 
 
@@ -544,6 +567,29 @@ def build_frame_shutter_ms(bmdt_info, n_frames, fps): # kepkockankenti simitott 
         return sh
     fallback = float(bmdt_info["shutter_ms"]) if bmdt_info.get("shutter_ms") is not None else 15.0
     return np.full(n_frames, fallback, dtype=np.float64)
+
+
+def build_frame_iso(bmdt_info, n_frames, fps): # kepkockankenti simitott ISO ertek a bmdt atombol
+    if bmdt_info is None:
+        return None
+    cam_t = bmdt_info.get("cam_t")
+    cam_iso = bmdt_info.get("cam_iso")
+    if cam_t is not None and cam_iso is not None and len(cam_t) >= 2:
+        valid = cam_iso > 0.0
+        if np.count_nonzero(valid) >= 2:
+            t_f = np.arange(n_frames, dtype=np.float64) / fps
+            iso_arr = np.interp(t_f, cam_t[valid], cam_iso[valid])
+            if n_frames >= 7:
+                sigma = 3.0
+                rad = int(round(3.0 * sigma))
+                kx = np.arange(-rad, rad + 1, dtype=np.float64)
+                kern = np.exp(-0.5 * (kx / sigma) ** 2)
+                kern /= kern.sum()
+                iso_arr = np.convolve(np.pad(iso_arr, (rad, rad), mode="edge"), kern, mode="valid")
+            return iso_arr
+    if bmdt_info.get("iso_med") is not None:
+        return np.full(n_frames, float(bmdt_info["iso_med"]), dtype=np.float64)
+    return None
 
 
 def resolve_auto_mahony_gains(t_imu, gyro, acc, imu_map, kp_arg, ki_arg): # mozgas-adaptiv Mahony PI erositesek
@@ -2176,8 +2222,11 @@ def render_vuze(
     auto_wb=1,
     interp=False,
     interp_scale=0.5,
+    ai_denoise=False,
+    ai_denoise_strength=1.0,
+    ai_denoise_cb=None,
     cancel_event=None,
-): # optimalizalt batch-elt CUDA + 10-bit NVENC pipeline
+): # optimalizalt batch-elt CUDA/MPS + 10-bit NVENC/VideoToolbox pipeline
     if eye_size <= 0 or eye_size % 2 != 0:
         raise ValueError(f"Az --eye erteknek pozitiv paros szamnak kell lennie, kapott: {eye_size}")
     if mode not in ("none", "shake", "horizon", "both"):
@@ -2379,6 +2428,22 @@ def render_vuze(
             out_pix_fmt = "yuv420p"
             v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq)]
 
+    ai_denoiser = None
+    frame_iso = None
+    ai_dn_info = ""
+    if bool(ai_denoise):
+        from vuze_fastdvdnet import AdaptiveFastDVDnet
+        try:
+            print(f"FastDVDnet AI denoise betoltese (no tiling, strength={ai_denoise_strength:.2f})...")
+            ai_denoiser = AdaptiveFastDVDnet(
+                device, is_360=is_360, strength=ai_denoise_strength
+            )
+            frame_iso = build_frame_iso(bmdt_info, nb_frames, fps)
+            ai_dn_info = f" | AI Denoise=FastDVDnet (ISO>=280/sotet)"
+        except Exception as exc:
+            print(f"FIGYELEM: FastDVDnet kihagyva ({exc}), normal bilaterali szures marad.")
+            ai_denoiser = None
+
     interpolator = None
     out_fps_str = fps_str
     interp_info = ""
@@ -2394,7 +2459,7 @@ def render_vuze(
         seam_info = " | SeamAlign=stride 1 (minden frame)" if seam_align_stride == 1 else f" | SeamAlign=stride {seam_align_stride}"
     print(
         f"Pipeline: {'10-bit' if bit10 else '8-bit'} ({in_pix_fmt}) | "
-        f"Denoise={denoise:.2f} | CAS sharpen={sharpen:.2f} | Rolling shutter={rs_ms:.1f} ms | fps={out_fps_str}{seam_info}{interp_info}"
+        f"Denoise={denoise:.2f} | CAS sharpen={sharpen:.2f} | Rolling shutter={rs_ms:.1f} ms | fps={out_fps_str}{seam_info}{ai_dn_info}{interp_info}"
     )
 
     enc = subprocess.Popen(
@@ -2738,13 +2803,15 @@ def render_vuze(
 
                     if wb_mat_yuv is not None:
                         out_y, out_uv = apply_wb_gains_yuv(out_y, out_uv, wb_mat_yuv)
-                    if denoise > 0.0:
-                        out_y = bilateral_denoise(out_y, valid_y, denoise, is_chroma=False)
-                        out_uv = bilateral_denoise(out_uv, valid_uv, denoise, is_chroma=True)
-                    if sharpen > 0.0:
-                        out_y = cas_sharpen_luma(out_y, valid_y, sharpen)
+                    if ai_denoiser is None:
+                        if denoise > 0.0:
+                            out_y = bilateral_denoise(out_y, valid_y, denoise, is_chroma=False)
+                            out_uv = bilateral_denoise(out_uv, valid_uv, denoise, is_chroma=True)
+                        if sharpen > 0.0:
+                            out_y = cas_sharpen_luma(out_y, valid_y, sharpen)
 
                     cur_y, cur_uv = out_y, out_uv
+                    cur_vy, cur_vuv = valid_y, valid_uv
                 else:
                     if mode != "none" or rs_rotvecs is not None or g_y is None:
                         Rm = stab_mats[min(idx, len(stab_mats) - 1)]
@@ -2760,15 +2827,15 @@ def render_vuze(
 
                     ey = F.grid_sample(y, g_y, mode=grid_mode, padding_mode="zeros", align_corners=False).to(pix_dtype)
                     valid_y = (g_y[..., 0] > -1.5).unsqueeze(1) if (denoise > 0.0 or sharpen > 0.0) else None
-                    if denoise > 0.0:
+                    if ai_denoiser is None and denoise > 0.0:
                         ey = bilateral_denoise(ey, valid_y, denoise, is_chroma=False)
                     uv_mode = "bilinear" if use_mps else ("bicubic" if sharpen > 0.0 else "bilinear")
                     euv = F.grid_sample(uv, g_uv, mode=uv_mode, padding_mode="zeros", align_corners=False)
                     if uv_mode == "bicubic":
                         euv = euv.clamp(-128.0, 127.0)
                     euv = (euv + 128.0).to(pix_dtype)
-                    if denoise > 0.0:
-                        valid_uv = (g_uv[..., 0] > -1.5).unsqueeze(1)
+                    valid_uv = (g_uv[..., 0] > -1.5).unsqueeze(1) if denoise > 0.0 else None
+                    if ai_denoiser is None and denoise > 0.0:
                         euv = bilateral_denoise(euv, valid_uv, denoise, is_chroma=True)
                     if repair_states is not None:
                         ey_f = ey.float()
@@ -2780,30 +2847,100 @@ def render_vuze(
                         ey, euv, valid_y = stereo_vfixer.apply_yuv(ey, euv, idx, valid_y=valid_y)
                     if wb_mat_yuv is not None:
                         ey, euv = apply_wb_gains_yuv(ey, euv, wb_mat_yuv)
-                    if sharpen > 0.0:
+                    if ai_denoiser is None and sharpen > 0.0:
                         ey = cas_sharpen_luma(ey, valid_y, sharpen)
 
                     cur_y, cur_uv = ey, euv
+                    cur_vy, cur_vuv = valid_y, valid_uv
 
-                if interpolator is None:
-                    if not _emit_frame(cur_y, cur_uv):
-                        break
-                elif idx == 0:
-                    interpolator.prime(cur_y, cur_uv)
-                    if not _emit_frame(cur_y, cur_uv):
-                        break
+                if ai_denoiser is None:
+                    if interpolator is None:
+                        if not _emit_frame(cur_y, cur_uv):
+                            break
+                    elif idx == 0:
+                        interpolator.prime(cur_y, cur_uv)
+                        if not _emit_frame(cur_y, cur_uv):
+                            break
+                    else:
+                        mid_y, mid_uv = interpolator.step(cur_y, cur_uv)
+                        if not _emit_frame(mid_y, mid_uv):
+                            break
+                        if not _emit_frame(cur_y, cur_uv):
+                            break
                 else:
-                    mid_y, mid_uv = interpolator.step(cur_y, cur_uv)
-                    if not _emit_frame(mid_y, mid_uv):
-                        break
-                    if not _emit_frame(cur_y, cur_uv):
+                    iso_i = float(frame_iso[min(idx, len(frame_iso) - 1)]) if frame_iso is not None else iso_med
+                    ready = ai_denoiser.push(idx, cur_y, cur_uv, cur_vy, cur_vuv, iso_val=iso_i)
+                    aborted = False
+                    for r_idx, r_y, r_uv, r_vy, r_vuv, used_ai in ready:
+                        if not used_ai and denoise > 0.0:
+                            r_y = bilateral_denoise(r_y, r_vy, denoise, is_chroma=False)
+                            r_uv = bilateral_denoise(r_uv, r_vuv, denoise, is_chroma=True)
+                        sh_eff = (min(0.45, sharpen * 1.2) if sharpen > 0.0 else 0.0) if used_ai else sharpen
+                        if sh_eff > 0.0:
+                            r_y = cas_sharpen_luma(r_y, r_vy, sh_eff)
+                        if interpolator is None:
+                            if not _emit_frame(r_y, r_uv):
+                                aborted = True
+                                break
+                        elif r_idx == 0:
+                            interpolator.prime(r_y, r_uv)
+                            if not _emit_frame(r_y, r_uv):
+                                aborted = True
+                                break
+                        else:
+                            mid_y, mid_uv = interpolator.step(r_y, r_uv)
+                            if not _emit_frame(mid_y, mid_uv) or not _emit_frame(r_y, r_uv):
+                                aborted = True
+                                break
+                    if aborted:
                         break
 
                 idx += 1
                 if idx % 30 == 0:
-                    print(f"Renderelve: {idx}/{nb_frames} kepkocka")
+                    dn_suffix = ""
+                    if ai_denoiser is not None and ai_denoiser.frame_log:
+                        _, sig_l, alp_l = ai_denoiser.frame_log[-1]
+                        dn_suffix = f" | AI-DN ON (s={sig_l:.1f})" if (alp_l > 1e-4 and sig_l > 0.0) else " | AI-DN skip"
+                        if ai_denoise_cb is not None:
+                            ai_denoise_cb(
+                                [(s, a) for _, s, a in ai_denoiser.frame_log],
+                                max(nb_frames, idx),
+                                ai_denoiser.active_frames,
+                                ai_denoiser.total_frames,
+                                ai_denoiser.avg_sigma(),
+                                False,
+                            )
+                    print(f"Renderelve: {idx}/{nb_frames} kepkocka{dn_suffix}")
 
         if normal_eof and not stop_event.is_set():
+            if ai_denoiser is not None:
+                for r_idx, r_y, r_uv, r_vy, r_vuv, used_ai in ai_denoiser.flush():
+                    if not used_ai and denoise > 0.0:
+                        r_y = bilateral_denoise(r_y, r_vy, denoise, is_chroma=False)
+                        r_uv = bilateral_denoise(r_uv, r_vuv, denoise, is_chroma=True)
+                    sh_eff = (min(0.45, sharpen * 1.2) if sharpen > 0.0 else 0.0) if used_ai else sharpen
+                    if sh_eff > 0.0:
+                        r_y = cas_sharpen_luma(r_y, r_vy, sh_eff)
+                    if interpolator is None:
+                        if not _emit_frame(r_y, r_uv):
+                            break
+                    elif r_idx == 0:
+                        interpolator.prime(r_y, r_uv)
+                        if not _emit_frame(r_y, r_uv):
+                            break
+                    else:
+                        mid_y, mid_uv = interpolator.step(r_y, r_uv)
+                        if not _emit_frame(mid_y, mid_uv) or not _emit_frame(r_y, r_uv):
+                            break
+                if ai_denoise_cb is not None:
+                    ai_denoise_cb(
+                        [(s, a) for _, s, a in ai_denoiser.frame_log],
+                        max(idx, ai_denoiser.total_frames),
+                        ai_denoiser.active_frames,
+                        ai_denoiser.total_frames,
+                        ai_denoiser.avg_sigma(),
+                        True,
+                    )
             if interpolator is not None and idx > 0 and interpolator.prev_y is not None:
                 _emit_frame(interpolator.prev_y, interpolator.prev_uv)
             _put_with_stop(q_out, None, stop_event)
@@ -2843,6 +2980,11 @@ def render_vuze(
 
     if is_360 and seam_align and idx > 0:
         print(f"360 lokalis varrat-igazitas: {seam_computed_cnt}/{idx} kepkockan szamolva (stride={seam_align_stride})")
+    if ai_denoiser is not None:
+        print(
+            f"FastDVDnet AI denoise: {ai_denoiser.active_frames}/{ai_denoiser.total_frames} kepkocka "
+            f"(avg sigma={ai_denoiser.avg_sigma():.1f}, vagas={ai_denoiser.cut_count})"
+        )
     if interpolator is not None:
         print(
             f"RIFE v4.25 2x FPS: {interpolator.interp_count} interpolalt, "
@@ -2851,13 +2993,15 @@ def render_vuze(
     stereo_mode = "mono" if is_360 else "left-right"
     udta_atoms = {}
     g_stats = None
+    ai_dn_log = ai_denoiser.frame_log if (ai_denoiser is not None and ai_denoiser.frame_log) else None
     if atoms.get("bmdt") and bmdt_info is not None:
         stab_bmdt, g_stats = build_stabilized_bmdt(
-            atoms["bmdt"], bmdt_info, stab_mats, (idx if idx > 0 else nb_frames), fps, imu_map=imu_map
+            atoms["bmdt"], bmdt_info, stab_mats, (idx if idx > 0 else nb_frames), fps,
+            imu_map=imu_map, ai_denoise_log=ai_dn_log,
         )
         if stab_bmdt:
             udta_atoms[b"bmdt"] = stab_bmdt
-            udta_atoms[b"vdoc"] = build_telemetry_vdoc(imu_map=imu_map, fps=fps)
+            udta_atoms[b"vdoc"] = build_telemetry_vdoc(imu_map=imu_map, fps=fps, has_r10=bool(ai_dn_log))
     if atoms.get("slno"):
         udta_atoms[b"slno"] = atoms["slno"]
     if atoms.get("scfg"):
@@ -2887,10 +3031,13 @@ def render_vuze(
         parts.append("stereo-vfix=1")
     if repair_states is not None or temporal_states is not None or any(m is not None for m in raw_masks_360):
         parts.append("lens-repair=on")
+    if ai_denoiser is not None:
+        parts.append(f"FastDVDnet=on({ai_denoiser.active_frames}/{ai_denoiser.total_frames}f,avg_s={ai_denoiser.avg_sigma():.1f})")
     if interpolator is not None:
         parts.append(f"RIFE-v4.25=2x({out_fps_str})")
     if b"bmdt" in udta_atoms:
-        parts.append("udta:bmdt=VuzeXR-TLV(r0:30Hz-stab-acc/0gyro,r2:30Hz-iso/shut/wb,r3:1Hz-temp)")
+        r10_note = ",r10:30Hz-fastdvdnet" if ai_dn_log else ""
+        parts.append(f"udta:bmdt=VuzeXR-TLV(r0:30Hz-stab-acc/0gyro,r2:30Hz-iso/shut/wb,r3:1Hz-temp{r10_note})")
         parts.append("udta:vdoc=json-schema")
         parts.append("https://github.com/hgabor47/vuzexr_cuda_render")
     meta_tags = {
@@ -2972,6 +3119,8 @@ def render_vuze_jpg(
     jpeg_quality=2,
     stereo_vfix=1,
     auto_wb=1,
+    ai_denoise=False,
+    ai_denoise_strength=1.0,
 ): # Vuze XR 3D 180 SBS es 2D 360 mono JPG feldolgozas GPU-n
     if mode not in ("none", "shake", "horizon", "both"):
         raise ValueError(f"Ismeretlen stabilizacio mod: {mode!r}")
@@ -3079,17 +3228,44 @@ def render_vuze_jpg(
             else:
                 print("Auto WB: semleges kep (korrekcio nem szukseges)")
 
-        if denoise > 0.0 or sharpen > 0.0:
+        ai_dn_used = False
+        ai_dn_sigma = 0.0
+        ai_dn_status = "off"
+        if bool(ai_denoise):
+            from vuze_fastdvdnet import AdaptiveFastDVDnet
+
+            try:
+                ai_dn = AdaptiveFastDVDnet(device, is_360=is_360, strength=float(ai_denoise_strength))
+            except RuntimeError as exc:
+                print(f"FIGYELEM: FastDVDnet AI denoise (JPG) nem indithato ({exc}), visszaallas bilateralis zajszuresre.")
+                ai_dn_status = "unavailable"
+            else:
+                rgb_t, ai_dn_used, ai_dn_sigma, dn_p25, dn_fn, ai_dn_status = ai_dn.denoise_still_rgb(
+                    rgb_t, iso_val=iso_val, valid_mask=valid_mask, still_scale=0.85
+                )
+                del ai_dn
+                if use_cuda:
+                    torch.cuda.empty_cache()
+                iso_lbl = f"{iso_val:.0f}" if iso_val is not None else "n/a"
+                if ai_dn_used:
+                    print(f"FastDVDnet AI denoise (JPG): aktiv (sigma={ai_dn_sigma:.1f}, ISO={iso_lbl}, P25={dn_p25:.1f}, FN={dn_fn:.2f})")
+                elif ai_dn_status == "oom":
+                    print("FIGYELEM: FastDVDnet AI denoise (JPG) memoriahiany (OOM), visszaallas bilateralis zajszuresre.")
+                else:
+                    print(f"FastDVDnet AI denoise (JPG): kihagyva (vilagos/tiszta kep; ISO={iso_lbl}, P25={dn_p25:.1f}, FN={dn_fn:.2f})")
+
+        if (denoise > 0.0 and not ai_dn_used) or sharpen > 0.0:
             y_t, uv_t = _rgb_to_yuv709(rgb_t)
             y_t = y_t.to(pix_dtype)
             uv_t = uv_t.to(pix_dtype)
             if valid_mask is None:
                 valid_mask = torch.ones_like(y_t, dtype=torch.bool)
-            if denoise > 0.0:
+            if denoise > 0.0 and not ai_dn_used:
                 y_t = bilateral_denoise(y_t, valid_mask, denoise, is_chroma=False)
                 uv_t = bilateral_denoise(uv_t, valid_mask, denoise, is_chroma=True)
-            if sharpen > 0.0:
-                y_t = cas_sharpen_luma(y_t, valid_mask, sharpen)
+            sh_eff = (min(0.45, sharpen * 1.2) if sharpen > 0.0 else 0.0) if ai_dn_used else sharpen
+            if sh_eff > 0.0:
+                y_t = cas_sharpen_luma(y_t, valid_mask, sh_eff)
             rgb_t = _yuv709_to_rgb(y_t.float(), uv_t.float())
 
         if is_360:
@@ -3121,6 +3297,9 @@ def render_vuze_jpg(
         ]
         if leveled or mode in ("horizon", "both"):
             cmd += ["-XMP-GPano:PosePitchDegrees=0", "-XMP-GPano:PoseRollDegrees=0"]
+        if ai_dn_used:
+            note = f"vuze_cuda_render | FastDVDnet(sigma={ai_dn_sigma:.1f})"
+            cmd += [f"-Comment={note}", f"-XMP-dc:Description={note}"]
         cmd.append(out_path)
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
@@ -3128,6 +3307,11 @@ def render_vuze_jpg(
     else:
         print("FIGYELEM: exiftool nem talalhato a PATH-ban, EXIF/XMP metadata kihagyva.")
     print(f"Kesz: {out_path}")
+    return {
+        "ai_denoise_used": bool(ai_dn_used),
+        "ai_denoise_sigma": float(ai_dn_sigma),
+        "ai_denoise_status": ai_dn_status,
+    }
 
 
 if __name__ == "__main__":
@@ -3165,6 +3349,8 @@ if __name__ == "__main__":
     ap.add_argument("--auto-wb", type=int, choices=[0, 1], default=1, help="Automata feheregyensuly (WB) korrekcio (1=be [alap], 0=ki)")
     ap.add_argument("--interp", type=int, choices=[0, 1], default=0, help="2x FPS AI interpolacio (RIFE v4.25, MIT; 1=be [~24 MB egyszeri letoltes], 0=ki [alap])")
     ap.add_argument("--interp-scale", type=float, choices=[0.25, 0.5], default=0.5, help="RIFE optikai aramlas skala (0.5=legjobb minoseg [alap], 0.25=gyorsabb)")
+    ap.add_argument("--ai-denoise", type=int, choices=[0, 1], default=0, help="Adaptiv FastDVDnet AI zajszures MP4 es JPG modban (>=10 GB VRAM, no tiling, ~9.5 MB egyszeri letoltes; 0=ki [alap])")
+    ap.add_argument("--ai-denoise-strength", type=float, default=1.0, help="FastDVDnet AI zajszures erosseg-szorzo (alap: 1.0)")
     ap.add_argument("--tag-only", choices=["mono", "left-right"], default=None, help="Csak VLC-kompatibilis spatial metadata beleirasa (rendereles nelkul)")
     args = ap.parse_args()
     want_ui = (args.ui == 1) or (args.ui is None and not args.input and not args.tag_only)
@@ -3215,6 +3401,8 @@ if __name__ == "__main__":
                 jpeg_quality=args.jpeg_quality,
                 stereo_vfix=args.stereo_vfix,
                 auto_wb=args.auto_wb,
+                ai_denoise=bool(args.ai_denoise),
+                ai_denoise_strength=args.ai_denoise_strength,
             )
         else:
             if args.output:
@@ -3257,4 +3445,6 @@ if __name__ == "__main__":
                 auto_wb=args.auto_wb,
                 interp=bool(args.interp),
                 interp_scale=args.interp_scale,
+                ai_denoise=bool(args.ai_denoise),
+                ai_denoise_strength=args.ai_denoise_strength,
             )

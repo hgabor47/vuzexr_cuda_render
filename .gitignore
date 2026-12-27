@@ -1,6 +1,39 @@
-save
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+
+# PyInstaller & portable launcher runtime
+build/
+dist/
+*.spec
+*.exe
+app/
+bin/
+runtime/
+
+# Media, camera & temporary files
+save/
+videotemp/
 *.mp4
+*.MP4
+*.mov
+*.MOV
 *.jpg
-.venv
+*.JPG
+*.jpeg
+*.JPEG
 *.TH*
-.lancedb
+*.th*
+*.gcsv
+*_original
+*.tmp
+*.spatial.tmp
+*.log
+
+# Local tooling caches
+.lancedb/
+
+# Keep documentation screenshots
+!docs/
+!docs/**

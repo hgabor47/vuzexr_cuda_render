@@ -5,41 +5,61 @@ cd /d "%~dp0"
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 
-echo === PyInstaller ellenorzes ===
+echo === PyInstaller check ===
 "%PY%" -c "import PyInstaller" >nul 2>&1
 if errorlevel 1 (
-    echo PyInstaller nincs telepitve a .venv-be. Telepitheted ezzel:
+    echo PyInstaller is not installed in .venv. Install with:
     echo   "%PY%" -m pip install pyinstaller
     exit /b 1
 )
 
-echo === EXE forditas (onedir, konzol + UI) ===
+echo === Locating uv.exe ===
+set "UV_EXE="
+for /f "delims=" %%I in ('where uv.exe 2^>nul') do (
+    if not defined UV_EXE set "UV_EXE=%%I"
+)
+if not defined UV_EXE if exist "%USERPROFILE%\.local\bin\uv.exe" set "UV_EXE=%USERPROFILE%\.local\bin\uv.exe"
+if not defined UV_EXE (
+    echo ERROR: uv.exe not found. Install uv first:
+    echo   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+    exit /b 1
+)
+echo   Found: %UV_EXE%
+
+echo === Cleaning old build artifacts ===
+if exist "build" rmdir /s /q "build"
+if exist "dist\vuze_cuda_render.exe" del /f /q "dist\vuze_cuda_render.exe"
+if exist "vuze_cuda_render.spec" del /f /q "vuze_cuda_render.spec"
+
+echo === Building portable single-file EXE (launcher + scripts + uv.exe) ===
 "%PY%" -m PyInstaller ^
+    --onefile ^
+    --console ^
     --noconfirm ^
     --clean ^
-    --onedir ^
-    --console ^
     --name vuze_cuda_render ^
-    --hidden-import=vuze_ui ^
-    --hidden-import=vuze_lens_repair ^
-    --hidden-import=yaml ^
-    --collect-submodules=torch ^
-    vuze_cuda_render.py
+    --add-data "vuze_cuda_render.py;payload" ^
+    --add-data "vuze_lens_repair.py;payload" ^
+    --add-data "vuze_ui.py;payload" ^
+    --add-binary "%UV_EXE%;payload" ^
+    --exclude-module torch ^
+    --exclude-module numpy ^
+    --exclude-module yaml ^
+    --exclude-module tkinter ^
+    --exclude-module unittest ^
+    --exclude-module pydoc ^
+    vuze_launcher.py
 
 if errorlevel 1 (
-    echo HIBA: PyInstaller forditas sikertelen.
+    echo ERROR: PyInstaller build failed.
     exit /b 1
 )
 
-if exist "lens_masks" (
-    echo === lens_masks masolasa dist\vuze_cuda_render\lens_masks ===
-    xcopy /E /I /Y "lens_masks" "dist\vuze_cuda_render\lens_masks" >nul
-)
-
 echo.
-echo KESZ: dist\vuze_cuda_render\vuze_cuda_render.exe
-echo   - Dupla kattintas / argumentum nelkul / --ui=1  -> Grafikus felulet (UI)
-echo   - Fajlnev megadasaval / --ui=0                  -> Parancssori mod (CLI)
-echo FONTOS: ffmpeg.exe, ffprobe.exe es exiftool.exe legyen a PATH-ban
-echo         (vagy masold oket a dist\vuze_cuda_render\ mappaba).
+for %%F in ("dist\vuze_cuda_render.exe") do (
+    echo BUILD OK: %%~fF ^(%%~zF bytes^)
+)
+echo   - Double-click / no args / --ui=1  -^> GUI mode
+echo   - With files / --ui=0              -^> CLI mode
+echo   - --setup / --cpu-runtime          -^> Re-run runtime bootstrap
 endlocal

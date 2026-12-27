@@ -1,0 +1,25 @@
+{
+  "serial": "VXR1193200203",
+  "sensor_size": [
+    3040,
+    3040
+  ],
+  "defects": [
+    {
+      "id": "spot_0",
+      "cam_key": "CAM_0",
+      "eye": "right",
+      "mask_png": "VXR1193200203_CAM_0.png",
+      "sensor_center_uv": [
+        440.8,
+        1455.7
+      ],
+      "strength": 1.15,
+      "slope_reg": 0.04,
+      "calibrated_from": [
+        "HET_2755.MP4",
+        "HET_2670.MP4"
+      ]
+    }
+  ]
+}

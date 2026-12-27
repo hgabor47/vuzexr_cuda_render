@@ -18,6 +18,9 @@ import torch
 import torch.nn.functional as F
 
 def get_app_dir():
+    env_dir = os.environ.get("VUZE_APP_DIR")
+    if env_dir:
+        return os.path.abspath(env_dir)
     if getattr(sys, "frozen", False):
         return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +56,212 @@ def load_defect_profile(serial, lens_repair_arg="auto", masks_dir=DEFAULT_MASKS_
         return None
     print(f"Lencsehiba profil betoltve: {path} ({len(prof['defects'])} hiba)")
     return prof
+
+
+def get_defect_count(serial, masks_dir=DEFAULT_MASKS_DIR):
+    """Return the number of saved defects in serial's profile JSON (0 if missing/invalid)."""
+    return len(list_defects(serial, masks_dir=masks_dir))
+
+
+def list_defects(serial, masks_dir=DEFAULT_MASKS_DIR):
+    """Return list of defect dicts from serial's profile JSON ([] if missing/invalid)."""
+    if not serial:
+        return []
+    json_path = os.path.join(masks_dir, f"{serial}_defect.json")
+    if not os.path.isfile(json_path):
+        return []
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            prof = json.load(f)
+        defects = prof.get("defects", [])
+        return list(defects) if isinstance(defects, list) else []
+    except Exception:
+        return []
+
+
+def has_defect_profile(serial, masks_dir=DEFAULT_MASKS_DIR):
+    """Return True if a saved lens defect profile JSON exists for serial."""
+    return get_defect_count(serial, masks_dir=masks_dir) > 0
+
+
+def delete_defect_by_id(serial, defect_id=None, masks_dir=DEFAULT_MASKS_DIR):
+    """
+    Delete one saved defect by id (or all defects when defect_id is None).
+    Deletes a mask PNG only when no remaining defect references it.
+    Removes the JSON and preview PNG when no defects remain.
+    """
+    deleted = []
+    if not serial:
+        return deleted
+    json_path = os.path.join(masks_dir, f"{serial}_defect.json")
+    prev_name = f"{serial}_preview.png"
+    prev_path = os.path.join(masks_dir, prev_name)
+
+    if defect_id is None:
+        mask_names = []
+        if os.path.isfile(json_path):
+            try:
+                with open(json_path, "r", encoding="utf-8") as f:
+                    prof = json.load(f)
+                for d in prof.get("defects", []):
+                    mn = d.get("mask_png")
+                    if mn:
+                        mask_names.append(os.path.basename(mn))
+            except Exception:
+                pass
+            os.remove(json_path)
+            deleted.append(os.path.basename(json_path))
+
+        for mn in set(mask_names):
+            mp = os.path.join(masks_dir, mn)
+            if os.path.isfile(mp):
+                os.remove(mp)
+                deleted.append(mn)
+
+        if os.path.isfile(prev_path):
+            os.remove(prev_path)
+            deleted.append(prev_name)
+        return deleted
+
+    if not os.path.isfile(json_path):
+        return deleted
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            prof = json.load(f)
+    except Exception:
+        return deleted
+
+    defects = prof.get("defects", [])
+    if not isinstance(defects, list):
+        return deleted
+
+    remaining = [d for d in defects if d.get("id") != defect_id]
+    removed = [d for d in defects if d.get("id") == defect_id]
+    if not removed:
+        return deleted
+
+    still_used = {os.path.basename(d["mask_png"]) for d in remaining if d.get("mask_png")}
+    removed_masks = {os.path.basename(d["mask_png"]) for d in removed if d.get("mask_png")}
+    for mn in removed_masks - still_used:
+        mp = os.path.join(masks_dir, mn)
+        if os.path.isfile(mp):
+            os.remove(mp)
+            deleted.append(mn)
+
+    if not remaining:
+        os.remove(json_path)
+        deleted.append(os.path.basename(json_path))
+        if os.path.isfile(prev_path):
+            os.remove(prev_path)
+            deleted.append(prev_name)
+    else:
+        prof["defects"] = remaining
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(prof, f, indent=2, ensure_ascii=False)
+        deleted.append(f"{os.path.basename(json_path)}[{defect_id}]")
+
+    return deleted
+
+
+def delete_defect_profile(serial, masks_dir=DEFAULT_MASKS_DIR):
+    """Delete saved defect JSON, referenced mask PNGs, and preview PNG for serial."""
+    return delete_defect_by_id(serial, defect_id=None, masks_dir=masks_dir)
+
+
+def compute_saved_fix_preview_points(
+    path,
+    serial,
+    orig_w,
+    orig_h,
+    is_video=False,
+    is_360=False,
+    jpg_meta=None,
+    masks_dir=DEFAULT_MASKS_DIR,
+):
+    """
+    Pure-CPU projection of saved sensor_center_uv defect centers onto the opened preview image.
+    Returns list of (px, py, defect_id) in original preview pixel coordinates.
+    """
+    if not serial or orig_w <= 0 or orig_h <= 0:
+        return []
+    json_path = os.path.join(masks_dir, f"{serial}_defect.json")
+    if not os.path.isfile(json_path):
+        return []
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            prof = json.load(f)
+    except Exception:
+        return []
+
+    defects = prof.get("defects", [])
+    if not defects:
+        return []
+
+    pts = []
+    if not is_video:
+        cali_txt = jpg_meta.get("Cali") if jpg_meta else None
+        cam_set = parse_opencv_yaml_text(cali_txt) if cali_txt else None
+        if not cam_set:
+            return []
+        for d in defects:
+            uv = d.get("sensor_center_uv")
+            if not uv or len(uv) < 2:
+                continue
+            u_s, v_s = float(uv[0]), float(uv[1])
+            if u_s == 0.0 and v_s == 0.0:
+                continue
+            cam_key = d.get("cam_key", "CAM_0")
+            if cam_key not in cam_set:
+                continue
+            damaged_eye = d.get("eye", "right")
+            ray = _sensor_uv_to_rig_ray(u_s, v_s, cam_set[cam_key])
+            lon = math.atan2(float(ray[0]), float(ray[2]))
+            lat = math.asin(max(-1.0, min(1.0, float(-ray[1]))))
+            if is_360:
+                px = ((lon / (2.0 * math.pi) + 0.5) * orig_w - 0.5) % orig_w
+                py = (0.5 - lat / math.pi) * orig_h - 0.5
+            else:
+                eye_w = orig_w * 0.5
+                x_eye = (lon / math.pi + 0.5) * eye_w - 0.5
+                px = (eye_w + x_eye) if damaged_eye == "right" else x_eye
+                py = (0.5 - lat / math.pi) * orig_h - 0.5
+            pts.append((px, py, d.get("id", cam_key)))
+    else:
+        try:
+            atoms = _extract_vuze_atoms_local(path)
+        except Exception:
+            return []
+        if not all(k in atoms for k in ("cali", "lcrp", "rcrp")):
+            return []
+        try:
+            cam_set = parse_opencv_yaml_text(atoms["cali"].decode("utf-8", errors="ignore"))
+            lcrp = [int(x) for x in atoms["lcrp"].decode().split()[:2]]
+            rcrp = [int(x) for x in atoms["rcrp"].decode().split()[:2]]
+            le, re_ = _resolve_eye_mapping_local(cam_set, lcrp, rcrp)
+        except Exception:
+            return []
+        by_cam = {le["cam_key"]: le, re_["cam_key"]: re_}
+        is_single = (orig_w == orig_h)
+        sw = float(orig_w) if is_single else (orig_w * 0.5)
+        for d in defects:
+            uv = d.get("sensor_center_uv")
+            if not uv or len(uv) < 2:
+                continue
+            u_s, v_s = float(uv[0]), float(uv[1])
+            if u_s == 0.0 and v_s == 0.0:
+                continue
+            cam_key = d.get("cam_key", "CAM_0")
+            entry = by_cam.get(cam_key)
+            if entry is None:
+                continue
+            s_idx = int(entry["stream_idx"])
+            if is_single and s_idx != 0:
+                continue
+            cx, cy = float(entry["crop"][0]), float(entry["crop"][1])
+            px = (s_idx * sw) + (u_s - cx)
+            py = v_s - cy
+            pts.append((px, py, d.get("id", cam_key)))
+    return pts
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +752,9 @@ def sensor_mask_from_equirect_roi(mask_eq_np, rx0, ry0, eye_size, cam_cfg, senso
         f_der = k0 + th * (2.0 * k1 + th * (3.0 * k2 + th * (4.0 * k3 + th * 5.0 * k4)))
         th = (th - f_val / (f_der + 1e-8)).clamp(0.0, math.radians(115.0))
 
+    f_res = (th * (k0 + th * (k1 + th * (k2 + th * (k3 + th * k4)))) - r_d).abs()
+    valid_lens = (f_res < 0.02) & (th < math.radians(110.0))
+
     sin_th = torch.sin(th)
     d_lens = torch.stack([sin_th * (dx / r_d), sin_th * (dy / r_d), torch.cos(th)], dim=-1)
     d_eq = torch.matmul(d_lens, R_cam)  # lens -> rig
@@ -560,7 +772,8 @@ def sensor_mask_from_equirect_roi(mask_eq_np, rx0, ry0, eye_size, cam_cfg, senso
     gy = 2.0 * ((y_eq - ry0 + 0.5) / mh) - 1.0
     grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
     m_t = torch.from_numpy(mask_eq_np).unsqueeze(0).unsqueeze(0).to(device).float()
-    return F.grid_sample(m_t, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+    sampled = F.grid_sample(m_t, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+    return sampled * valid_lens.float().unsqueeze(0).unsqueeze(0)
 
 
 def crop_sensor_mask_for_video(sensor_mask_t, crop_xy, src_w, src_h):
@@ -1076,6 +1289,29 @@ def apply_frame_repair_4p(ey, euv, g_y, idx, repair_states, strength_mult=1.0):
 # ---------------------------------------------------------------------------
 # 360 temporal defect repair (for rotating North-Lock videos)
 # ---------------------------------------------------------------------------
+
+def _equirect_xy_to_sensor_uv(x_eq, y_eq, eye_size, cam_cfg):
+    """Exact algebraic inverse of _sensor_uv_to_rig_ray: equirect eye (x_eq, y_eq) -> uncropped sensor [u_s, v_s]."""
+    lon = ((float(x_eq) + 0.5) / float(eye_size) - 0.5) * math.pi
+    lat = (0.5 - (float(y_eq) + 0.5) / float(eye_size)) * math.pi
+    d_rig = np.array([
+        math.cos(lat) * math.sin(lon),
+        -math.sin(lat),
+        math.cos(lat) * math.cos(lon),
+    ], dtype=np.float64)
+    R_cam = np.array(cam_cfg["R"]["data"], dtype=np.float64).reshape(3, 3)
+    d_lens = d_rig @ R_cam.T
+    r_xy = math.hypot(float(d_lens[0]), float(d_lens[1]))
+    th = math.atan2(r_xy, float(d_lens[2]))
+    k0, k1, k2, k3, k4 = [float(cam_cfg[f"DistortionCoeffs_{i}"]) for i in range(5)]
+    r_d = th * (k0 + th * (k1 + th * (k2 + th * (k3 + th * k4))))
+    scale = (r_d / r_xy) if r_xy > 1e-12 else 0.0
+    K = np.array(cam_cfg["K"]["data"], dtype=np.float64).reshape(3, 3)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    u_s = cx + fx * float(d_lens[0]) * scale
+    v_s = cy + fy * float(d_lens[1]) * scale
+    return [round(float(u_s), 1), round(float(v_s), 1)]
+
 
 def _sensor_uv_to_rig_ray(u_s, v_s, cam_cfg, R_cam_override=None):
     K = np.array(cam_cfg["K"]["data"], dtype=np.float64).reshape(3, 3)
@@ -2229,7 +2465,7 @@ def _shift_mask_tensor(mask_t, sx, sy):
     return F.grid_sample(mask_t, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
 
 
-def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, strength=1.15, out_dir=None, ref_eye_size=None):
+def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, strength=1.15, out_dir=None, ref_eye_size=None, append=False):
     """Calibrate lens defect mask and profile JSON from MP4 and/or 3D 180 SBS JPG files."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if not inputs:
@@ -2421,9 +2657,28 @@ def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, stre
     veil = diff_num / (diff_den + 1e-4)
     smooth_raw = gaussian_blur((0.72 * sharp_loss + 0.28 * veil).clamp(0.0, 1.0), 10.0)
     peak_w = ((smooth_raw - 0.30) / 0.40).clamp(0.0, 1.0)
-    msum = float(peak_w.sum().item()) + 1e-6
-    cy_loc = float((peak_w[0, 0] * (yy - ry0)).sum().item() / msum)
-    cx_loc = float((peak_w[0, 0] * (xx - rx0)).sum().item() / msum)
+    scale_f = eye_size / 3000.0
+    seed_x_loc = float(cx_eye - rx0)
+    seed_y_loc = float(cy_eye - ry0)
+    seed_prior = torch.exp(-0.5 * (dist0 / (85.0 * scale_f)) ** 2).view(1, 1, Hr, Wr)
+    w_peak = peak_w * seed_prior
+    msum = float(w_peak.sum().item())
+    if msum > 20.0:
+        cy_det = float((w_peak[0, 0] * (yy - ry0)).sum().item() / msum)
+        cx_det = float((w_peak[0, 0] * (xx - rx0)).sum().item() / msum)
+        dx_det = cx_det - seed_x_loc
+        dy_det = cy_det - seed_y_loc
+        d_det = math.hypot(dx_det, dy_det)
+        max_shift = 25.0 * scale_f
+        if d_det > max_shift:
+            s_cl = max_shift / (d_det + 1e-6)
+            dx_det *= s_cl
+            dy_det *= s_cl
+        cx_loc = seed_x_loc + dx_det
+        cy_loc = seed_y_loc + dy_det
+    else:
+        cx_loc = seed_x_loc
+        cy_loc = seed_y_loc
     dist_c = torch.sqrt((xx - rx0 - cx_loc) ** 2 + (yy - ry0 - cy_loc) ** 2).view(1, 1, Hr, Wr)
     outer = dist_c > 235.0
     baseline = float(torch.quantile(smooth_raw[outer], 0.50).item()) if outer.any() else 0.15
@@ -2435,7 +2690,30 @@ def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, stre
 
     out_dir = out_dir or DEFAULT_MASKS_DIR
     os.makedirs(out_dir, exist_ok=True)
-    mask_name = f"{serial}_{cam_key}.png"
+    json_path = os.path.join(out_dir, f"{serial}_defect.json")
+
+    defects_list = []
+    existing_prof = None
+    if append and os.path.isfile(json_path):
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get("defects"), list):
+                existing_prof = loaded
+                defects_list = list(loaded["defects"])
+        except Exception:
+            existing_prof = None
+            defects_list = []
+
+    used_ids = {d.get("id") for d in defects_list}
+    k = 0
+    while f"spot_{k}" in used_ids:
+        k += 1
+    spot_id = f"spot_{k}"
+
+    used_masks = {os.path.basename(d.get("mask_png", "")) for d in defects_list if d.get("mask_png")}
+    base_mask_name = f"{serial}_{cam_key}.png"
+    mask_name = base_mask_name if base_mask_name not in used_masks else f"{serial}_{cam_key}_{spot_id}.png"
     mask_path = os.path.join(out_dir, mask_name)
 
     if cam_set is not None:
@@ -2443,33 +2721,30 @@ def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, stre
         sensor_t = sensor_mask_from_equirect_roi(mask_np, rx0, ry0, eye_size, cam_set[cam_key], sensor_size, device, R_pose=None)
         sensor_np = sensor_t[0, 0].cpu().numpy()
         write_gray_png(mask_path, sensor_np)
-        sy_i, sx_i = np.nonzero(sensor_np > 0.3)
-        center_uv = [round(float(sx_i.mean()), 1), round(float(sy_i.mean()), 1)] if len(sx_i) else [0.0, 0.0]
+        center_uv = _equirect_xy_to_sensor_uv(cx_eye, cy_eye, eye_size, cam_set[cam_key])
         prof_sensor_size = sensor_size
     else:
         full_eq = np.zeros((eye_size, eye_size), dtype=np.float32)
         full_eq[ry0:ry1, rx0:rx1] = mask_np
         write_gray_png(mask_path, full_eq)
-        center_uv = [round(rx0 + cx_loc, 1), round(ry0 + cy_loc, 1)]
+        center_uv = [round(float(cx_eye), 1), round(float(cy_eye), 1)]
         prof_sensor_size = [eye_size, eye_size]
 
-    prof = {
-        "serial": serial,
-        "sensor_size": prof_sensor_size,
-        "defects": [
-            {
-                "id": "spot_0",
-                "cam_key": cam_key,
-                "eye": damaged_eye,
-                "mask_png": mask_name,
-                "sensor_center_uv": center_uv,
-                "strength": float(strength),
-                "slope_reg": 0.04,
-                "calibrated_from": [os.path.basename(p) for p in inputs],
-            }
-        ],
+    new_defect = {
+        "id": spot_id,
+        "cam_key": cam_key,
+        "eye": damaged_eye,
+        "mask_png": mask_name,
+        "sensor_center_uv": center_uv,
+        "strength": float(strength),
+        "slope_reg": 0.04,
+        "calibrated_from": [os.path.basename(p) for p in inputs],
     }
-    json_path = os.path.join(out_dir, f"{serial}_defect.json")
+    defects_list.append(new_defect)
+    prof = dict(existing_prof) if existing_prof is not None else {}
+    prof["serial"] = serial
+    prof.setdefault("sensor_size", prof_sensor_size)
+    prof["defects"] = defects_list
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(prof, f, indent=2, ensure_ascii=False)
 
@@ -2480,7 +2755,7 @@ def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, stre
     ov[..., 2] *= (1.0 - 0.4 * mask_np)
     prev_path = os.path.join(out_dir, f"{serial}_preview.png")
     write_rgb_image(prev_path, np.concatenate([preview_roi, ov.astype(np.uint8)], axis=1))
-    print(f"Kesz! Profil: {json_path} | Maszk: {mask_path} | Elonezet: {prev_path}")
+    print(f"Kesz! Profil: {json_path} ({spot_id}, osszesen {len(defects_list)} hiba) | Maszk: {mask_path} | Elonezet: {prev_path}")
     print(f"  {used} minta atlagolva | sensor_center_uv={center_uv} | area>0.5={int((mask_np>0.5).sum())} px")
     return {
         "json_path": json_path,
@@ -2491,6 +2766,8 @@ def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, stre
         "damaged_eye": damaged_eye,
         "center_uv": center_uv,
         "used": used,
+        "defect_id": spot_id,
+        "total_defects": len(defects_list),
     }
 
 

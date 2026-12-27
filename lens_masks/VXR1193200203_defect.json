@@ -11,14 +11,13 @@
       "eye": "right",
       "mask_png": "VXR1193200203_CAM_0.png",
       "sensor_center_uv": [
-        440.8,
-        1455.7
+        400.7,
+        1441.3
       ],
       "strength": 1.15,
       "slope_reg": 0.04,
       "calibrated_from": [
-        "HET_2755.MP4",
-        "HET_2670.MP4"
+        "HET_2656.JPG"
       ]
     }
   ]

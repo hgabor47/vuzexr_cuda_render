@@ -1,0 +1,260 @@
+[English](README.md) | **Magyar**
+
+# Vuze XR CUDA Render
+
+GPU-gyorsított (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) feldolgozó, stabilizáló és sztereó lencsesérülés-javító eszköz **Vuze XR 3D 180° SBS** és **2D 360°** videókhoz és fotókhoz — beépített grafikus felülettel (UI), parancssori móddal (CLI) és ~25 MB-os hordozható egyfájlos Windows EXE-vel.
+
+| Kötegelt konvertálás (UI) | Nagyítható előnézet és lencsehiba jelölés |
+| :---: | :---: |
+| ![Kötegelt konvertálás (UI)](docs/ui_screenshot.jpg) | ![Nagyítható előnézet és lencsehiba jelölés](docs/ui_lens_fix.jpg) |
+
+---
+
+## Fő funkciók
+
+- **Automatikus formátumfelismerés (MP4 és JPG):**
+  - **3D 180° SBS videó (`scfg=180`):** bal/jobb szem automatikus párosítása, 10-bit HEVC Main 10 (`p010le`), 2-menetes GPU-gyorsított 4-paraméteres sztereó lencsesérülés-javítás.
+  - **2D 360° mono videó (`scfg=360`):** **North Lock** irány- és horizontzárás (ZUPT dinamikus giroszkóp-bias követéssel), automata 4-DOF + **lokális 2D `(dx, dy)` varrat-igazítás** (`5°` keskeny varrat, IMU mozgásérzékelő `--seam-align-stride`), optikai `dehaze` és **2-menetes 3D gömbi érintősíkos temporális foltpótlás**.
+  - **3D 180° SBS JPG (`Scfg=180`):** 4-paraméteres sztereó foltjavítás, gömbi `PosePitch/PoseRoll` horizont-vízszintezés (+ GPano nullázás), automata GPU bilaterális zajszűrés + CAS élesítés.
+  - **2D 360° mono JPG (`Scfg=360`):** lencsefolt-maszk + optikai `dehaze_360_lens`, `±180°` varratmentes 360° horizont-vízszintezés, automata zajszűrés + CAS élesítés.
+- **IMU stabilizáció és képjavítás:** `bmdt` TLV telemetria (`500 Hz` IMU, `30 Hz` ISO és záridő), Mahony PI szenzorfúzió automata `kp/ki` értékkel, dinamikus záridő-alapú `sync_ms`, `15 ms` rolling shutter kompenzáció, `FlatNoise + ISO` alapú automata zajszűrés és zajküszöbös (coring) CAS élesítés.
+- **VLC-kompatibilis spatial metaadat:** Spatial Media v1 (`exiftool -n`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`), valamint 360° `mono` videóknál bináris Spatial Media v2 (`st3d=0` + `sv3d/equi`) MP4 box injektálás.
+- **Egyfájlos hordozható Release EXE (~25 MB):** beágyazott `uv.exe`-vel első indításkor automatikusan letölti a gépnek megfelelő **PyTorch CUDA (`cu124`)** vagy **CPU** futtatókörnyezetet, és szükség esetén az `ffmpeg`, `ffprobe` és `exiftool` binárisokat is.
+- **CPU fallback:** NVIDIA CUDA nélkül automatikusan CPU / `libx265` módban fut (8 GB-os NVIDIA GPU-n is biztonságosan működik, valós GPU memóriaigény ~2,1–2,3 GB).
+
+---
+
+## Gyors indítás
+
+### A) Hordozható Windows EXE (ajánlott)
+
+1. Töltsd le a **`vuze_cuda_render.exe`** fájlt a [Releases](../../releases) oldalról.
+2. **Grafikus felület (UI):** indítsd el dupla kattintással (vagy `vuze_cuda_render.exe --ui=1`).
+3. **Parancssori mód (CLI):** adj meg fájlokat vagy kapcsolókat:
+   ```powershell
+   vuze_cuda_render.exe HET_2755.MP4
+   vuze_cuda_render.exe *.JPG -q 2
+   ```
+4. **Első indítás:** az EXE mellé (vagy írásvédett helyen a `%LOCALAPPDATA%\VuzeRender\` mappába) automatikusan letölti a Python 3.12 + PyTorch CUDA/CPU futtatókörnyezetet (`runtime\`) és a hiányzó `ffmpeg`/`ffprobe`/`exiftool` eszközöket (`bin\`).
+   - `--setup` — futtatókörnyezet újraellenőrzése / javítása
+   - `--cpu-runtime` — CPU-s PyTorch kényszerítése (CUDA nélkül)
+
+### B) Futtatás forráskódból
+
+**Követelmények:** Python 3.12 + `.venv` (`torch`, `numpy`, `pyyaml`, beépített `tkinter`), valamint `ffmpeg`, `ffprobe` és `exiftool` a `PATH`-ban.
+
+```powershell
+# Grafikus felület (fájl argumentum nélkül automatikusan ez indul)
+python vuze_cuda_render.py
+python vuze_cuda_render.py --ui=1
+
+# Parancssori mód kényszerítése
+python vuze_cuda_render.py --ui=0
+```
+
+---
+
+## Grafikus felület (UI)
+
+1. **`OPEN DIR`** — válaszd ki a forráskönyvtárat. A bal oldali listában megjelenik minden támogatott fájl (`Name`, `Type`, `Fix`, `Size`, `Date`, `Status`) automatikusan felismert típussal (`3D 180 MP4`, `2D 360 MP4`, `3D 180 JPG`, `2D 360 JPG`) és `ON` / `ON (N)` / `—` lencsefix jelzéssel.
+2. **`SAVE DIR`** — válaszd ki a mentési könyvtárat (ha nincs megadva, az `OPEN DIR`-be ment).
+3. **`OPEN`, `Show Fix`, `Mark Lens Damage`, `Save Fix` / `Add Fix` és `Delete Fix`** — a kijelölt fájl előnézete a jobb oldalon nyílik meg, és **egérgörgővel `1×–10×` nagyítható** (jobb/középső egérgomb húzással mozgatható). A **`Show Fix`** jelölőnégyzettel (alapból bepipálva) számozott **piros kereszt (`#1`, `#2`, ...)** mutatja a mentett lencsehibák helyét minden megnyitott fotón és videón. Egy **3D 180° SBS JPG** fotón a `Mark Lens Damage` gombbal kattints a sérülés **pontos közepére** (sárga **`NEW`** kereszt jelzi), majd a **`Save Fix`** (további foltoknál **`Add Fix`**) gombbal add hozzá a profilhoz a `lens_masks\` mappába. **Tipp:** csak a legszükségesebb hibákat jelöld be, mert minden egyes folt számításigényes és növeli a renderidőt. A **`Delete Fix`** gombbal több folt esetén külön ablakból választhatod ki a törlendő foltot (vagy törölheted az összeset).
+4. **Kijelölés és `CONVERT`** — jelölj ki egy vagy több sort (**`Shift`**, **`Ctrl`**, **`Ctrl+A`**, vagy **`Select All`** / **`Clear`**), majd kattints a **`CONVERT`** gombra. A fájlok sorban, alapértelmezett beállításokkal készülnek el; alul követhető az összesített és az aktuális fájl állapota + élő napló. A **`STOP`** gomb biztonságosan megszakítja a futást (félkész MP4 törlése).
+
+---
+
+## Lencsefix használata lépésről lépésre (UI)
+
+A **Lens Fix** lényege, hogy a lencsesérülés fix helyen van a kamera szenzorán, ezért **kameránként elég egyszer** beállítani. A program a kamera szériaszáma alapján elmenti a maszkot a `lens_masks\` mappába, és utána **automatikusan** alkalmazza minden ebből a kamerából származó **3D 180° / 2D 360° fotóra és videóra** (a bal oldali listában a `Fix` oszlopban `ON` vagy `ON (N)` jelzi).
+
+> **Fontos szabályok:**
+> - **Kalibrálni csak 3D 180° SBS JPG fotón lehet** (ott látja a másik, ép lencse is ugyanazt a területet), de a mentett maszk a **360°-os fotókon és videókon is** automatikusan működik.
+> - **Minél kevesebb foltot jelölj meg** — csak a tényleg zavaró sérüléseket, mert minden egyes folt növeli a renderidőt.
+
+### 1. Lencsehiba hozzáadása (első és további foltok)
+
+1. **`OPEN DIR`** → válaszd ki a mappát, ahol van legalább egy jó részletgazdag **3D 180° JPG** fotó (a csempe, szekrény, textúrás felület ideális a pontos méréshez).
+2. Kattints egy **3D 180° JPG** sorra → **`OPEN`** (vagy dupla kattintás).
+3. **Egérgörgővel nagyíts rá (`1×–10×`)** a homályos foltra; jobb/középső egérgombbal (vagy sima bal húzással, amíg a jelölés ki van kapcsolva) mozgasd középre.
+4. Kattints a **`Mark Lens Damage`** gombra → **`Mark Lens Damage: ON`** állapotba vált, a kurzor célkereszt lesz.
+5. Kattints a sérülés **pontos közepére** → megjelenik a **sárga `NEW` kereszt** (ha mellément, nyugodtan kattinthatsz újra, áthelyezi).
+6. Kattints a **`Save Fix`** gombra (ha már van mentett folt, a gomb felirata **`Add Fix`**).
+   - Lefut a kalibrálás, a státusz zöldre vált (**`Lens Fix: ACTIVE (1 spot, ...)`**), a képen megjelenik a számozott **piros `#1` kereszt**, a listában pedig `ON` (több foltnál `ON (2)`).
+7. **További folt hozzáadásához:** ismételd meg a **3–6. lépést** a következő sérülésen (**`Add Fix`** gombbal hozzáadja a meglévőhöz, `#2` néven).
+
+### 2. Meglévő lencsehiba javítása (pontosítása / áthelyezése)
+
+Mivel az **`Add Fix`** nem felülír, hanem új foltot ad hozzá, javításhoz ez a pontos sorrend:
+
+1. Nyiss meg egy képet a kamerából (`OPEN`), és nézd meg a **`Show Fix`** pipával, melyik számozott piros kereszt (`#1`, `#2`…) van rossz helyen.
+2. Kattints a **`Delete Fix`** gombra, és töröld azt a hibás foltot (1 foltnál `Yes`, többnél jelöld ki a listában a számát → **`Delete Selected`**).
+3. *(Opcionálisan nyiss meg egy élesebb, részletgazdagabb **3D 180° JPG** képet, ha az előző túl sima/sötét volt.)*
+4. **`Mark Lens Damage`** → nagyíts rá, kattints a folt **pontosabb közepére** → **`Save Fix`** (vagy **`Add Fix`**).
+
+### 3. Lencsehiba törlése (egy folt vagy az összes)
+
+1. Nyiss meg bármilyen fotót vagy videót az adott kamerából (`OPEN`), hogy a zöld **`Lens Fix: ACTIVE (...)`** megjelenjen.
+2. Kattints a **`Delete Fix`** gombra:
+   - **Ha 1 folt van:** megerősítés → **`Yes`**. A profil törlődik, a `Lens Fix` kikapcsol (`OFF`, a listában `—`).
+   - **Ha 2 vagy több folt van:** megnyílik egy választóablak a számozott listával (`#1`, `#2`…, ami megegyezik a képen látható piros számokkal):
+     - **Csak egy folt eltávolítása:** jelöld ki a listában → **`Delete Selected`**.
+     - **Összes folt eltávolítása:** **`Delete All`** → megerősítés.
+
+### 4. Ellenőrzés és renderelés
+
+- A **`Show Fix`** jelölőnégyzettel (alapból bepipálva) bármelyik megnyitott 180°/360° fotón és videón azonnal látod a piros `#1`, `#2` keresztekkel, hol fog dolgozni a javítás.
+- Ha minden rendben, a bal oldali listában jelöld ki a fájlokat (`Shift` / `Ctrl` / `Select All`) → **`CONVERT`**, és a lencsejavítás automatikusan lefut minden `ON` / `ON (N)` jelű fájlon.
+
+---
+
+## Parancssori használat (`vuze_cuda_render.py`)
+
+```powershell
+# Alapértelmezett: 10-bit Main 10, stabilizáció + vízszintezés, auto zajszűrés/élesítés, auto lencsejavítás
+python vuze_cuda_render.py input.MP4
+
+# Lágyabb svenk + rolling shutter kompenzáció
+python vuze_cuda_render.py input.MP4 --smooth 2.0 --rs-ms 15
+
+# Lencsejavítás kikapcsolása vagy pontosabb Pass 1 követés
+python vuze_cuda_render.py input.MP4 --lens-repair off
+python vuze_cuda_render.py input.MP4 --repair-stride 1 --repair-strength 1.0
+
+# Vuze XR JPG fotók (automatikus 3D 180° SBS / 2D 360° mono felismerés)
+python vuze_cuda_render.py photo_180.JPG
+python vuze_cuda_render.py photo_360.JPG
+python vuze_cuda_render.py *.JPG -q 2
+```
+
+### Főbb parancssori kapcsolók
+
+| Kapcsoló | Alapérték | Leírás |
+| --- | --- | --- |
+| `input` | *(opcionális)* | Nyers Vuze XR MP4 vagy összefűzött JPG fájl(ok) (pl. `*.JPG`); üresen UI mód indul |
+| `--ui [0\|1]` | auto | Grafikus felület (`1` = be, `0` = ki / csak parancssor) |
+| `-o`, `--output` | automatikus | Kimeneti útvonal (csak 1 bemenetnél; alap: `_180_SBS_hevc.mp4` / `_360_hevc.mp4` / `_180_SBS.jpg` / `_360.jpg`) |
+| `-q`, `--jpeg-quality` | `2` | JPG mód: FFmpeg JPEG minőség (kisebb = jobb) |
+| `--stab` | `both` | Stabilizáció mód: `none`, `shake`, `horizon`, `both` |
+| `--eye` | `2880` | Egy szem felbontása px-ben (`2880` → `5760×2880`, páros szám kell) |
+| `--cq` | `17` | NVENC / `libx265` minőség (kisebb = jobb minőség, nagyobb fájl) |
+| `--smooth` | `0.8` | Zero-fázisú Gauss-simítás erőssége másodpercben (pl. `0.5–2.0`) |
+| `--imu-map` | `-y,x,z` | IMU → kamera tengelyleképezés |
+| `--sync-ms` | `auto` | Dinamikus `bmdt` záridő-alapú IMU időeltolás (`T_base - 0.5·shutter[i]`), mozgó klipnél optikai `T_base` kalibrációval |
+| `--gyro-scale` | `1.0` | Finomhangoló giroszkóp szorzó (`deg/s → rad/s` automatikus) |
+| `--kp` | `auto` | Mahony gravitációs arányos visszacsatolás (`auto`: mozgó=`0.05`, nyugodt=`0.15`) |
+| `--ki` | `auto` | Mahony giroszkóp bias integráló erősség (`auto`: mozgó=`0.01`, nyugodt=`0.02`) |
+| `--swap-eyes` | ki | Bal/jobb kimeneti szemek felcserélése |
+| `--all-audio` | ki | Összes hangsáv átmásolása (ne csak az első) |
+| `--8bit` | ki | Régi 8-bites `yuv420p` kimenet (alap: 10-bit HEVC Main 10 `p010le`) |
+| `--sharpen [0.0–1.0]` | `auto` (`const=0.35`) | GPU zajküszöbös (coring) CAS élesítés + `bicubic` UV (`0` = ki) |
+| `--denoise [0.0–1.0]` | `auto` (`const=0.35`) | GPU élvédő bilaterális zajszűrő Y és UV síkon (`0` = ki) |
+| `--rs-ms [ms]` | `15.0` | Rolling shutter kompenzáció kiolvasási ideje ms-ban (`0` = ki) |
+| `--lens-repair` | `auto` | Lencsehiba-javítás: `auto` (szériaszám alapján), `off`, vagy profil `.json` útvonal |
+| `--repair-strength` | `1.0` | Lencsehiba-javítás erősség-szorzó |
+| `--repair-stride` | `2` | 180° `Pass 1` követés lépésköze (`1` = minden frame, `2` = gyorsabb) |
+| `--no-seam-align` | ki | 360° mód: automata 4-DOF és lokális 2D varrat-igazítás kikapcsolása |
+| `--seam-align-stride` | `2` | 360° mód: lokális 2D varrat-igazítás lépésköze (gyors fordulatnál automata `1`; `1` = minden képkockán) |
+| `--no-temporal-repair` | ki | 360° mód: időbeli (temporális) lencsefolt-pótlás kikapcsolása |
+| `--mask-expand` | `36.0` | 360° mód: lencsefolt-maszk kiterjesztése a külső fátyol-udvarra px-ben (`0` = ki) |
+| `--northlock` | `1` | 360° mód: iránytartás / World Lock (`1` = be [ZUPT + fix észak/horizont], `0` = ki / követő svenk) |
+| `--tag-only` | ki | Csak VLC-kompatibilis spatial metaadat beleírása (`mono` / `left-right`, renderelés nélkül) |
+
+---
+
+## Lencsesérülés kalibrálás (`vuze_lens_repair.py`)
+
+A lencsesérülés (karc, homályos folt) helye fix a kamera szenzorán, ezért **kameránként elég egyszer kalibrálni** — akár a grafikus felületen (`Mark Lens Damage` → `Save Fix`), akár parancssorból:
+
+| Előtte — Kijelölt lencsesérülés (#1) | Utána — Javított eredmény |
+| :---: | :---: |
+| ![Kinagyított lencsesérülés folt #1 piros kereszttel](docs/lens_damage_zoom.jpg) | ![Javított lencsesérülés eredmény](docs/lens_damage_repaired.jpg) |
+
+```powershell
+# Interaktív kijelölés videóból (kattintás a folt közepére)
+python vuze_lens_repair.py calibrate video1.MP4 video2.MP4
+
+# Parancssori kalibrálás ismert SBS koordinátával
+python vuze_lens_repair.py calibrate video1.MP4 video2.MP4 --seed 3218,1417
+
+# Kalibrálás 3D 180° SBS JPG fotókból
+python vuze_lens_repair.py calibrate *.JPG --seed 3218,1417
+
+# Önálló 3D 180° SBS JPG foltjavítás (vízszintezés és zajszűrés nélkül)
+python vuze_lens_repair.py repair-jpg photo_180.JPG
+```
+
+### Hogyan működik?
+1. A kiválasztott középpont körül ROI ablakot nyit a sérült szemen és keresősávot az ép másik szemen.
+2. MP4-ből alapból **24 mintát** (vagy az összes megadott 180° JPG-t) megvizsgál textúra-kapuzott, 4-paraméteres sík-illesztett sztereó igazítással (`dx = a + b·x + c·y, dy = d0`).
+3. Kombinálja az élességvesztést (`72%`) és a szürke fátylat/színeltérést (`28%`), majd 8-iterációs Newton–Raphson polinom-inverzióval visszavetíti a teljes nyers `3040×3040` szenzorra.
+4. A `lens_masks/` mappába menti a maszkot (`<serial>_<CAM>.png`), a kamera-profilt (`<serial>_defect.json`) és az ellenőrző előnézetet (`<serial>_preview.png`).
+
+**Példa profil JSON (`lens_masks/VXR1234567890_defect.json`):**
+```json
+{
+  "serial": "VXR1234567890",
+  "sensor_size": [3040, 3040],
+  "defects": [
+    {
+      "id": "spot_0",
+      "cam_key": "CAM_0",
+      "eye": "right",
+      "mask_png": "VXR1234567890_CAM_0.png",
+      "sensor_center_uv": [440.8, 1455.7],
+      "strength": 1.15,
+      "slope_reg": 0.04,
+      "calibrated_from": ["video1.MP4", "video2.MP4"]
+    }
+  ]
+}
+```
+> **Több sérülés ugyanazon a kamerán:** a grafikus felületen nyiss meg egy 3D 180° SBS JPG fotót, jelöld ki a következő sérülés pontos közepét, majd kattints az **`Add Fix`** gombra (érdemes minél kevesebb foltot kijelölni, mert minden hiba számításigényes). Parancssorban továbbra is kalibrálhatod a második foltot egy másik `--out-dir` mappába, és felveheted új elemként a `"defects": [...]` listába.
+
+### `calibrate` kapcsolók
+
+| Kapcsoló | Alapérték | Leírás |
+| --- | --- | --- |
+| `inputs` | *(kötelező)* | Nyers Vuze MP4 vagy 3D 180° SBS JPG fájlok (glob minta is működik) |
+| `--seed` | *(interaktív ablak)* | Sérülés közepe teljes SBS képen, pl. `3218,1417` |
+| `--samples` | `24` | MP4-ből mintavételezett képkockák száma összesen |
+| `--serial` | *(automatikus)* | Kamera szériaszám felülbírálása (`slno` / `XMP-app:Slno`) |
+| `--strength` | `1.15` | Alapértelmezett javítási erősség a profil JSON-ban |
+| `--out-dir` | `lens_masks` | Kimeneti mappa |
+
+### `repair-jpg` kapcsolók
+
+| Kapcsoló | Alapérték | Leírás |
+| --- | --- | --- |
+| `inputs` | *(kötelező)* | 3D 180° SBS JPG fájlok vagy glob minta (pl. `*.JPG`) |
+| `-o`, `--output` | `<input>_repaired.jpg` | Kimeneti JPG útvonal (csak 1 bemenetnél) |
+| `--suffix` | `_repaired` | Kimeneti fájlnév utótag |
+| `--profile` | `auto` | `auto` vagy konkrét `*_defect.json` útvonal |
+| `--strength` | `1.0` | Javítás erősség-szorzó |
+| `--seed` | *(automatikus)* | Kézi középpont felülbírálás (pl. `3218,1417`) |
+| `-q`, `--quality` | `2` | FFmpeg JPEG minőség (kisebb = jobb) |
+
+---
+
+## Hordozható EXE fordítása (`build_exe.bat`)
+
+Szükséges hozzá: `pyinstaller` a `.venv`-ben (`.venv\Scripts\python.exe -m pip install pyinstaller`) és `uv.exe` a `PATH`-ban (vagy `%USERPROFILE%\.local\bin\uv.exe`).
+
+```powershell
+.\build_exe.bat
+```
+
+Az elkészülő **`dist\vuze_cuda_render.exe`** (~24 MB) egyetlen önálló fájl, amely tartalmazza a launchert, a Python modulokat és a beágyazott `uv.exe`-t.
+
+---
+
+## Projektfájlok
+
+| Fájl / Mappa | Szerepe |
+| --- | --- |
+| `vuze_cuda_render.py` | Főprogram (GUI + CLI): 3D 180° SBS és 2D 360° mono MP4/JPG feldolgozó motor |
+| `vuze_ui.py` | Tkinter grafikus felület (több soros kijelölés, `1×–10×` nagyítható előnézet, `Mark Lens Damage`) |
+| `vuze_lens_repair.py` | Lencsesérülés-kalibráló (`calibrate`), sztereó JPG javító (`repair-jpg`) és 4p / 3D gömbi temporális motor |
+| `vuze_launcher.py` | Könnyű stdlib launcher a hordozható EXE-hez (első indításos `uv` runtime + FFmpeg/ExifTool telepítő) |
+| `build_exe.bat` | PyInstaller (`--onefile`) fordító szkript |
+| `lens_masks/` | Kamera-szériaszám alapú maszkok és profil JSON fájlok |
+| `docs/` | UI és lencsehiba előtte/utána képernyőképek (`ui_screenshot.jpg`, `ui_lens_fix.jpg`, `lens_damage_zoom.jpg`, `lens_damage_repaired.jpg`) |

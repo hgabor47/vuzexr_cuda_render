@@ -159,7 +159,27 @@ python vuze_cuda_render.py *.JPG -q 2
 | `--northlock` | `1` | 360° mode: heading / World Lock (`1` = on [ZUPT + fixed north/horizon], `0` = off / follow pan) |
 | `--stereo-vfix` | `1` | 3D 180° SBS mode: real-time horizon + 4-corner vertical stereo alignment (`1` = on, `0` = off) |
 | `--auto-wb` | `1` | Automatic white balance (WB) color correction (`1` = on [clip-level for MP4], `0` = off) |
-| `--tag-only` | off | Inject VLC-compatible spatial metadata only (`mono` / `left-right`, no re-encode) |
+| `--tag-only` | off | Inject VLC & Quest 3-compatible spatial metadata only (`mono` / `left-right`, no re-encode) |
+
+---
+
+## Output Filenames & Spatial Metadata
+
+Every rendered file automatically receives the exact filename suffix and spatial metadata required for native VR playback (including **Meta Quest 3** and **VLC**):
+
+| File Type | Default Filename | Spatial Media v2 MP4 Boxes | EXIF / XMP Tags (`exiftool`) |
+| --- | --- | --- | --- |
+| **3D 180° SBS MP4** | `<name>_180_SBS_hevc.mp4` | `st3d` (`mode=2`, left-right) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0x40000000`, `right=0x40000000`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=left-right`, `ProjectionType=half_equirectangular` |
+| **2D 360° mono MP4** | `<name>_360_hevc.mp4` | `st3d` (`mode=0`, mono) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0`, `right=0`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=mono`, `ProjectionType=equirectangular` |
+| **3D 180° SBS JPG** | `<name>_180_LR_SBS.jpg` | *(N/A — JPEG)* | Original EXIF copied (`-TagsFromFile ... -all:all`) + `XMP-GSpherical:Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` + `XMP-GPano:ProjectionType=equirectangular`, `UsePanoramaViewer=True`, `FullPanoWidthPixels=W`, `FullPanoHeightPixels=H`, `CroppedAreaImageWidthPixels=W`, `CroppedAreaImageHeightPixels=H`, `CroppedAreaLeftPixels=0`, `CroppedAreaTopPixels=0`, `PoseHeadingDegrees=0`, `PosePitchDegrees=0`, `PoseRollDegrees=0` *(when leveled)* |
+| **2D 360° mono JPG** | `<name>_360.jpg` | *(N/A — JPEG)* | Original EXIF copied (`-TagsFromFile ... -all:all`) + `XMP-GSpherical:Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=mono` + `XMP-GPano:ProjectionType=equirectangular`, `UsePanoramaViewer=True`, `FullPanoWidthPixels=W`, `FullPanoHeightPixels=H`, `CroppedAreaImageWidthPixels=W`, `CroppedAreaImageHeightPixels=H`, `CroppedAreaLeftPixels=0`, `CroppedAreaTopPixels=0`, `PoseHeadingDegrees=0`, `PosePitchDegrees=0`, `PoseRollDegrees=0` *(when leveled)* |
+
+### How Meta Quest 3 & VR Players Use These
+
+- **3D 180° SBS MP4:** Meta Quest 3 ignores filename keywords (`180`, `SBS`, `LR`, `3D`) for stereo MP4 auto-detection. It relies on the binary **Spatial Media v2** boxes (`st3d=2` + `sv3d/equi` `0x40000000` half-sphere bounds) together with v1 `ProjectionType=half_equirectangular` to launch directly in immersive 3D 180° mode without manual switching.
+- **2D 360° mono MP4:** `st3d=0` + full-sphere `sv3d/equi` (`0,0,0,0`) + `ProjectionType=equirectangular` opens directly in 360° mono mode on both Meta Quest 3 and VLC.
+- **3D 180° SBS JPG:** The Quest 3 gallery expects clean `2:1` `XMP-GPano` bounds (`CroppedAreaLeftPixels=0`, `PoseHeading/Pitch/Roll=0`) together with `XMP-GSpherical:StereoMode=left-right` to open immediately as immersive VR180. The `_180_LR_SBS.jpg` suffix ensures third-party VR players that detect stereo by filename (`_LR_` or `_SBS_`) also recognize it automatically.
+- **2D 360° mono JPG:** `XMP-GSpherical:StereoMode=mono` + leveled `2:1` `XMP-GPano` opens directly as a full 360° panorama.
 
 ---
 

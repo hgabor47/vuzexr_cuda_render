@@ -159,7 +159,27 @@ python vuze_cuda_render.py *.JPG -q 2
 | `--northlock` | `1` | 360° mód: iránytartás / World Lock (`1` = be [ZUPT + fix észak/horizont], `0` = ki / követő svenk) |
 | `--stereo-vfix` | `1` | 3D 180° SBS mód: valós idejű horizont + 4 sarok függőleges sztereó igazítás (`1` = be, `0` = ki) |
 | `--auto-wb` | `1` | Automata fehéregyensúly (WB) színkorrekció (`1` = be [videónál klipenként fix], `0` = ki) |
-| `--tag-only` | ki | Csak VLC-kompatibilis spatial metaadat beleírása (`mono` / `left-right`, renderelés nélkül) |
+| `--tag-only` | ki | Csak VLC- és Quest 3-kompatibilis spatial metaadat beleírása (`mono` / `left-right`, renderelés nélkül) |
+
+---
+
+## Kimeneti fájlnevek és spatial metaadatok
+
+Minden legenerált fájl automatikusan megkapja azt a fájlnév-utótagot és spatial metaadatot, amely a natív VR lejátszáshoz szükséges (beleértve a **Meta Quest 3**-at és a **VLC**-t):
+
+| Fájltípus | Alap fájlnév | Spatial Media v2 MP4 boxok | EXIF / XMP tagek (`exiftool`) |
+| --- | --- | --- | --- |
+| **3D 180° SBS MP4** | `<név>_180_SBS_hevc.mp4` | `st3d` (`mode=2`, left-right) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0x40000000`, `right=0x40000000`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=left-right`, `ProjectionType=half_equirectangular` |
+| **2D 360° mono MP4** | `<név>_360_hevc.mp4` | `st3d` (`mode=0`, mono) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0`, `right=0`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=mono`, `ProjectionType=equirectangular` |
+| **3D 180° SBS JPG** | `<név>_180_LR_SBS.jpg` | *(nem értelmezett — JPEG)* | Eredeti EXIF átmásolva (`-TagsFromFile ... -all:all`) + `XMP-GSpherical:Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` + `XMP-GPano:ProjectionType=equirectangular`, `UsePanoramaViewer=True`, `FullPanoWidthPixels=W`, `FullPanoHeightPixels=H`, `CroppedAreaImageWidthPixels=W`, `CroppedAreaImageHeightPixels=H`, `CroppedAreaLeftPixels=0`, `CroppedAreaTopPixels=0`, `PoseHeadingDegrees=0`, `PosePitchDegrees=0`, `PoseRollDegrees=0` *(vízszintezéskor)* |
+| **2D 360° mono JPG** | `<név>_360.jpg` | *(nem értelmezett — JPEG)* | Eredeti EXIF átmásolva (`-TagsFromFile ... -all:all`) + `XMP-GSpherical:Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=mono` + `XMP-GPano:ProjectionType=equirectangular`, `UsePanoramaViewer=True`, `FullPanoWidthPixels=W`, `FullPanoHeightPixels=H`, `CroppedAreaImageWidthPixels=W`, `CroppedAreaImageHeightPixels=H`, `CroppedAreaLeftPixels=0`, `CroppedAreaTopPixels=0`, `PoseHeadingDegrees=0`, `PosePitchDegrees=0`, `PoseRollDegrees=0` *(vízszintezéskor)* |
+
+### Hogyan használja ezeket a Meta Quest 3 és a többi VR lejátszó?
+
+- **3D 180° SBS MP4:** a Meta Quest 3 sztereó MP4 automatikus felismerésénél **figyelmen kívül hagyja a fájlnévben lévő kulcsszavakat** (`180`, `SBS`, `LR`, `3D`). A bináris **Spatial Media v2** boxok (`st3d=2` + `sv3d/equi` `0x40000000` félgömb határok) és a v1 `ProjectionType=half_equirectangular` alapján nyitja meg egyből immerzív 3D 180° módban, kézi átkapcsolás nélkül.
+- **2D 360° mono MP4:** az `st3d=0` + teljes gömbös `sv3d/equi` (`0,0,0,0`) + `ProjectionType=equirectangular` kombinációval nyílik meg közvetlenül 360° mono módban Quest 3-on és VLC-ben.
+- **3D 180° SBS JPG:** a Quest 3 galériája tiszta `2:1` `XMP-GPano` határokat (`CroppedAreaLeftPixels=0`, `PoseHeading/Pitch/Roll=0`) és `XMP-GSpherical:StereoMode=left-right` taget vár, hogy azonnal immerzív VR180-ként jelenítse meg a képet. A `_180_LR_SBS.jpg` fájlnévvégződés pedig biztosítja, hogy a fájlnév alapján felismerő külső VR lejátszók (`_LR_` vagy `_SBS_`) is automatikusan sztereónak érzékeljék.
+- **2D 360° mono JPG:** az `XMP-GSpherical:StereoMode=mono` és a vízszintezett `2:1` `XMP-GPano` metaadatokkal azonnal teljes 360°-os panorámaként nyílik meg.
 
 ---
 

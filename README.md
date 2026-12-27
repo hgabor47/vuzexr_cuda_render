@@ -18,7 +18,7 @@ GPU-accelerated (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) processor, stab
   - **3D 180° SBS JPG (`Scfg=180`):** 4-parameter stereo defect repair, spherical `PosePitch/PoseRoll` horizon leveling (with GPano reset to `0`), real-time horizon + 4-corner vertical stereo alignment (`--stereo-vfix 1`), automatic GPU bilateral denoise + CAS sharpen.
   - **2D 360° mono JPG (`Scfg=360`):** projected defect mask + optical `dehaze_360_lens`, `±180°` seamless circular horizon leveling, automatic denoise + CAS sharpen.
 - **IMU stabilization & image quality:** exact `bmdt` TLV telemetry (`500 Hz` IMU, `30 Hz` ISO & shutter), Mahony PI sensor fusion with auto `kp/ki`, dynamic shutter-aware `sync_ms`, `15 ms` rolling-shutter compensation, clip-level / image auto white balance (`--auto-wb 1`, linear median chromaticity with highlight roll-off & disco/stage-light protection), and `FlatNoise + ISO` adaptive bilateral denoise & coring CAS sharpen.
-- **VLC-compatible spatial metadata:** Spatial Media v1 (`exiftool -n`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`), plus binary Spatial Media v2 (`st3d=0` + `sv3d/equi`) MP4 box injection for 360° `mono` videos.
+- **VLC & Quest 3-compatible spatial metadata:** Spatial Media v1 (`exiftool`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`) + clean `2:1` `XMP-GPano` (`PoseHeading/Pitch/Roll=0`) for JPG photos (`_180_LR_SBS.jpg` / `_360.jpg`), plus binary Spatial Media v2 (`st3d` + `sv3d/equi`) MP4 box injection for both **3D 180° SBS** (`st3d=2`, `half_equirectangular`, `0x40000000` bounds) and **2D 360° `mono`** (`st3d=0`) videos.
 - **Portable single-file Release EXE (~25 MB):** embeds `uv.exe` and automatically downloads the right **PyTorch CUDA (`cu124`)** or **CPU** runtime on first launch, plus `ffmpeg`, `ffprobe`, and `exiftool` if not already on `PATH`.
 - **CPU fallback:** automatically falls back to CPU / `libx265` when CUDA is unavailable. Runs comfortably on **8 GB NVIDIA GPUs** (actual peak PyTorch allocation ~2.1–2.3 GB).
 
@@ -132,7 +132,7 @@ python vuze_cuda_render.py *.JPG -q 2
 | --- | --- | --- |
 | `input` | *(optional)* | Raw Vuze XR MP4 or stitched JPG file(s) (e.g. `*.JPG`); opens UI when omitted |
 | `--ui [0\|1]` | auto | Graphical interface (`1` = on, `0` = off / CLI only) |
-| `-o`, `--output` | auto | Output path (single input only; defaults: `_180_SBS_hevc.mp4` / `_360_hevc.mp4` / `_180_SBS.jpg` / `_360.jpg`) |
+| `-o`, `--output` | auto | Output path (single input only; defaults: `_180_SBS_hevc.mp4` / `_360_hevc.mp4` / `_180_LR_SBS.jpg` / `_360.jpg`) |
 | `-q`, `--jpeg-quality` | `2` | JPG mode: FFmpeg JPEG quality (lower = better) |
 | `--stab` | `both` | Stabilization mode: `none`, `shake`, `horizon`, `both` |
 | `--eye` | `2880` | Per-eye resolution in px (`2880` → `5760×2880`, must be even) |

@@ -1048,7 +1048,7 @@ class VuzeApp:
                 if ext in (".jpg", ".jpeg"):
                     meta = read_jpg_metadata(inp)
                     w, _ = probe_image_size(inp)
-                    suffix = "_360.jpg" if detect_jpg_is_360(meta, w) else "_180_SBS.jpg"
+                    suffix = "_360.jpg" if detect_jpg_is_360(meta, w) else "_180_LR_SBS.jpg"
                     out_path = os.path.join(out_dir, stem + suffix)
                     if os.path.normcase(os.path.abspath(out_path)) == os.path.normcase(os.path.abspath(inp)):
                         out_path = os.path.join(out_dir, stem + "_out" + suffix)

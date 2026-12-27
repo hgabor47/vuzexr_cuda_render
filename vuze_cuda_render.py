@@ -1665,15 +1665,22 @@ def _read_box_hdr(buf, pos, limit=None):
     return sz, bt, hdr
 
 
-def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono"): # streamelt Spatial Media v2 (st3d + sv3d/equi) MP4 iras
+def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono", is_180=None): # streamelt Spatial Media v2 (st3d + sv3d/equi) MP4 iras
     mode_map = {"mono": 0, "top-bottom": 1, "left-right": 2}
     if stereo_mode not in mode_map:
         raise ValueError(f"Ismeretlen stereo_mode: {stereo_mode!r}")
 
+    if is_180 is None:
+        is_180 = (stereo_mode == "left-right")
+
     st3d = _mp4_box(b"st3d", struct.pack(">IB", 0, mode_map[stereo_mode]))
     svhd = _mp4_box(b"svhd", struct.pack(">I", 0) + b"vuze_cuda_render\x00")
     prhd = _mp4_box(b"prhd", struct.pack(">Iiii", 0, 0, 0, 0))
-    equi = _mp4_box(b"equi", struct.pack(">IIIII", 0, 0, 0, 0, 0))
+    if is_180:
+        # equi version/flags=0, top=0, bottom=0, left=0x40000000 (0.25), right=0x40000000 (0.25) for VR180
+        equi = _mp4_box(b"equi", struct.pack(">IIIII", 0, 0, 0, 0x40000000, 0x40000000))
+    else:
+        equi = _mp4_box(b"equi", struct.pack(">IIIII", 0, 0, 0, 0, 0))
     sv3d = _mp4_box(b"sv3d", svhd + _mp4_box(b"proj", prhd + equi))
     add_bytes = st3d + sv3d
 
@@ -1871,27 +1878,30 @@ def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono"): # streamelt Spatial Med
         raise
 
 
-def apply_spatial_metadata(mp4_path, stereo_mode="left-right"): # VLC-kompatibilis Spatial Media v1 + v2 metadata beleirasa
-    if stereo_mode == "mono":
-        inject_mp4_spatial_v2(mp4_path, stereo_mode="mono")
-        print(f"Spatial Media v2 (st3d=0 + sv3d/equi) beleirva: {mp4_path}")
+def apply_spatial_metadata(mp4_path, stereo_mode="left-right"): # VLC- es Quest 3-kompatibilis Spatial Media v1 + v2 metadata beleirasa
+    mode_map = {"mono": 0, "top-bottom": 1, "left-right": 2}
+    if stereo_mode in mode_map:
+        inject_mp4_spatial_v2(mp4_path, stereo_mode=stereo_mode)
+        bounds_note = ", 180 bounds" if stereo_mode == "left-right" else ""
+        print(f"Spatial Media v2 (st3d={mode_map[stereo_mode]} + sv3d/equi{bounds_note}) beleirva: {mp4_path}")
 
     exiftool = shutil.which("exiftool") or shutil.which("exiftool.exe")
     if not exiftool:
         print("FIGYELEM: exiftool nem talalhato a PATH-ban, XMP metadata kihagyva.")
         return
 
+    proj_type = "half_equirectangular" if stereo_mode == "left-right" else "equirectangular"
     cmd = [
         exiftool, "-overwrite_original", "-n", "-api", "largefilesupport",
         "-XMP-GSpherical:Spherical=true",
         "-XMP-GSpherical:Stitched=true",
         f"-XMP-GSpherical:StereoMode={stereo_mode}",
-        "-XMP-GSpherical:ProjectionType=equirectangular",
+        f"-XMP-GSpherical:ProjectionType={proj_type}",
         mp4_path,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode == 0:
-        print(f"Spatial metadata beleirva ({stereo_mode}, VLC-kompatibilis): {mp4_path}")
+        print(f"Spatial metadata beleirva ({stereo_mode}, {proj_type}, VLC/Quest 3-kompatibilis): {mp4_path}")
     else:
         print(f"FIGYELEM: exiftool hiba ({res.stderr.strip()}), XMP metadata kihagyva.")
 
@@ -2769,8 +2779,24 @@ def render_vuze_jpg(
     write_rgb_image(out_path, out_rgb, jpeg_q=jpeg_quality)
     exiftool = find_exiftool()
     if exiftool:
-        cmd = [exiftool, "-overwrite_original", "-TagsFromFile", jpg_path, "-all:all"]
-        if leveled:
+        stereo_mode = "mono" if is_360 else "left-right"
+        cmd = [
+            exiftool, "-overwrite_original", "-TagsFromFile", jpg_path, "-all:all",
+            "-XMP-GSpherical:Spherical=true",
+            "-XMP-GSpherical:Stitched=true",
+            "-XMP-GSpherical:ProjectionType=equirectangular",
+            f"-XMP-GSpherical:StereoMode={stereo_mode}",
+            "-XMP-GPano:ProjectionType=equirectangular",
+            "-XMP-GPano:UsePanoramaViewer=True",
+            f"-XMP-GPano:FullPanoWidthPixels={w}",
+            f"-XMP-GPano:FullPanoHeightPixels={h}",
+            f"-XMP-GPano:CroppedAreaImageWidthPixels={w}",
+            f"-XMP-GPano:CroppedAreaImageHeightPixels={h}",
+            "-XMP-GPano:CroppedAreaLeftPixels=0",
+            "-XMP-GPano:CroppedAreaTopPixels=0",
+            "-XMP-GPano:PoseHeadingDegrees=0",
+        ]
+        if leveled or mode in ("horizon", "both"):
             cmd += ["-XMP-GPano:PosePitchDegrees=0", "-XMP-GPano:PoseRollDegrees=0"]
         cmd.append(out_path)
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -2850,7 +2876,7 @@ if __name__ == "__main__":
             else:
                 _meta = read_jpg_metadata(inp)
                 _w, _ = probe_image_size(inp)
-                suffix = "_360.jpg" if detect_jpg_is_360(_meta, _w) else "_180_SBS.jpg"
+                suffix = "_360.jpg" if detect_jpg_is_360(_meta, _w) else "_180_LR_SBS.jpg"
                 out = os.path.splitext(inp)[0] + suffix
             render_vuze_jpg(
                 inp,

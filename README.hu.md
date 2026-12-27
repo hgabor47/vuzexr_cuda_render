@@ -18,7 +18,7 @@ GPU-gyorsított (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) feldolgozó, st
   - **3D 180° SBS JPG (`Scfg=180`):** 4-paraméteres sztereó foltjavítás, gömbi `PosePitch/PoseRoll` horizont-vízszintezés (+ GPano nullázás), valós idejű horizont + 4 sarok függőleges sztereó igazítás (`--stereo-vfix 1`), automata GPU bilaterális zajszűrés + CAS élesítés.
   - **2D 360° mono JPG (`Scfg=360`):** lencsefolt-maszk + optikai `dehaze_360_lens`, `±180°` varratmentes 360° horizont-vízszintezés, automata zajszűrés + CAS élesítés.
 - **IMU stabilizáció és képjavítás:** `bmdt` TLV telemetria (`500 Hz` IMU, `30 Hz` ISO és záridő), Mahony PI szenzorfúzió automata `kp/ki` értékkel, dinamikus záridő-alapú `sync_ms`, `15 ms` rolling shutter kompenzáció, automata klip-/képszintű fehéregyensúly korrekció (`--auto-wb 1`, lineáris medián kromatikusság csúcsfény-védelemmel és diszkó/színpadi fény védelemmel), valamint `FlatNoise + ISO` alapú automata zajszűrés és zajküszöbös (coring) CAS élesítés.
-- **VLC-kompatibilis spatial metaadat:** Spatial Media v1 (`exiftool -n`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`), valamint 360° `mono` videóknál bináris Spatial Media v2 (`st3d=0` + `sv3d/equi`) MP4 box injektálás.
+- **VLC- és Quest 3-kompatibilis spatial metaadat:** Spatial Media v1 (`exiftool`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`) + szabvány `2:1` `XMP-GPano` (`PoseHeading/Pitch/Roll=0`) JPG fotókhoz (`_180_LR_SBS.jpg` / `_360.jpg`), valamint bináris Spatial Media v2 (`st3d` + `sv3d/equi`) MP4 box injektálás mind **3D 180° SBS** (`st3d=2`, `half_equirectangular`, `0x40000000` bounds), mind **2D 360° `mono`** (`st3d=0`) videóknál.
 - **Egyfájlos hordozható Release EXE (~25 MB):** beágyazott `uv.exe`-vel első indításkor automatikusan letölti a gépnek megfelelő **PyTorch CUDA (`cu124`)** vagy **CPU** futtatókörnyezetet, és szükség esetén az `ffmpeg`, `ffprobe` és `exiftool` binárisokat is.
 - **CPU fallback:** NVIDIA CUDA nélkül automatikusan CPU / `libx265` módban fut (8 GB-os NVIDIA GPU-n is biztonságosan működik, valós GPU memóriaigény ~2,1–2,3 GB).
 
@@ -132,7 +132,7 @@ python vuze_cuda_render.py *.JPG -q 2
 | --- | --- | --- |
 | `input` | *(opcionális)* | Nyers Vuze XR MP4 vagy összefűzött JPG fájl(ok) (pl. `*.JPG`); üresen UI mód indul |
 | `--ui [0\|1]` | auto | Grafikus felület (`1` = be, `0` = ki / csak parancssor) |
-| `-o`, `--output` | automatikus | Kimeneti útvonal (csak 1 bemenetnél; alap: `_180_SBS_hevc.mp4` / `_360_hevc.mp4` / `_180_SBS.jpg` / `_360.jpg`) |
+| `-o`, `--output` | automatikus | Kimeneti útvonal (csak 1 bemenetnél; alap: `_180_SBS_hevc.mp4` / `_360_hevc.mp4` / `_180_LR_SBS.jpg` / `_360.jpg`) |
 | `-q`, `--jpeg-quality` | `2` | JPG mód: FFmpeg JPEG minőség (kisebb = jobb) |
 | `--stab` | `both` | Stabilizáció mód: `none`, `shake`, `horizon`, `both` |
 | `--eye` | `2880` | Egy szem felbontása px-ben (`2880` → `5760×2880`, páros szám kell) |

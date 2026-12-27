@@ -67,7 +67,7 @@ def extract_vuze_atoms(path): # cali, bmdt, crop es konfig atomok kinyerese
                 name = btype.decode("ascii", errors="replace") # olvashato nev
                 if name in ("moov", "udta"): # cel kontener boxok
                     scan(pos + hdr, box_end) # belepes
-                elif name in ("cali", "bmdt", "scfg", "pmod", "rcrp", "lcrp", "slno", "modl"): # cel atomok
+                elif name in ("cali", "bmdt", "scfg", "pmod", "rcrp", "lcrp", "slno", "modl", "vdoc"): # cel atomok
                     payload_len = box_end - (pos + hdr)
                     if payload_len > 0:
                         f.seek(pos + hdr) # payload eleje
@@ -213,6 +213,8 @@ def parse_bmdt(bmdt_bytes): # bájtpontos TLV parser a Vuze XR bmdt atomhoz (IMU
     gyro = np.array(gyro_list, dtype=np.float64)
     acc = np.array(acc_list, dtype=np.float64)
     iso_med = float(np.median(isos)) if isos else None
+    iso_min = float(min(isos)) if isos else None
+    iso_max = float(max(isos)) if isos else None
     shutter_ms = float(np.median(shutters)) * 1000.0 if shutters else None
     temp_range = (float(min(temps)), float(max(temps))) if temps else None
 
@@ -233,12 +235,108 @@ def parse_bmdt(bmdt_bytes): # bájtpontos TLV parser a Vuze XR bmdt atomhoz (IMU
         "gyro": gyro,
         "acc": acc,
         "iso_med": iso_med,
+        "iso_min": iso_min,
+        "iso_max": iso_max,
         "shutter_ms": shutter_ms,
         "temp_range": temp_range,
         "cam_frames": cam_frames,
         "cam_t": np.array(cam_ts_list, dtype=np.float64) if cam_ts_list else None,
         "cam_shutter_ms": np.array(cam_shut_ms_list, dtype=np.float64) if cam_shut_ms_list else None,
     }
+
+
+def build_stabilized_bmdt(raw_bmdt_bytes, bmdt_info, stab_mats, n_frames, fps, imu_map="-y,x,z"):
+    """
+    Build a Vuze XR-compatible moov/udta/bmdt payload for stabilized output MP4:
+    - Keeps valid rtype=2 (30 Hz ISO, shutter, fper, camera AWB wr/wg/wb) verbatim.
+    - Keeps valid rtype=3 (1 Hz camera temperature) verbatim.
+    - Replaces 500 Hz rtype=0 with 30 Hz anti-aliased acceleration rotated into the
+      stabilized camera frame (preserving ~1 g magnitude and linear G-shake) with zeroed gyro.
+    Returns (bytes_bmdt, g_stats).
+    """
+    records = []
+    pos = 0
+    n = len(raw_bmdt_bytes)
+    while pos + 4 <= n:
+        length, rtype, _rch = struct.unpack_from("<HBB", raw_bmdt_bytes, pos)
+        rec_end = pos + 2 + length
+        if length < 2 or rec_end > n:
+            break
+        if rtype == 2 and length >= 32:
+            ts_f, shut, _fper, _wr, _wg, _wb, _iso = struct.unpack_from("<Q2f3IH", raw_bmdt_bytes, pos + 4)
+            if ts_f < 10**12 and math.isfinite(shut):
+                records.append((int(ts_f), 2, raw_bmdt_bytes[pos:rec_end]))
+        elif rtype == 3 and length >= 14:
+            ts_t, temp = struct.unpack_from("<Qf", raw_bmdt_bytes, pos + 4)
+            if ts_t < 10**12 and math.isfinite(temp):
+                records.append((int(ts_t), 3, raw_bmdt_bytes[pos:rec_end]))
+        pos = rec_end
+
+    g_stats = None
+    t_imu = bmdt_info.get("t") if bmdt_info is not None else None
+    acc_raw = bmdt_info.get("acc") if bmdt_info is not None else None
+    if t_imu is not None and acc_raw is not None and len(t_imu) >= 2 and n_frames > 0 and fps > 0:
+        t0 = float(t_imu[0])
+        # Orthogonal map: v_cam = v_imu @ A_map, exact inverse: v_imu = v_cam @ A_map.T
+        A_map = map_imu_axes(np.eye(3, dtype=np.float64), imu_map)
+        a_cam_all = map_imu_axes(np.asarray(acc_raw, dtype=np.float64), imu_map)
+        half_win = 0.5 / float(fps)
+        n_mats = len(stab_mats) if stab_mats else 0
+        a_stab_cam = np.zeros((n_frames, 3), dtype=np.float64)
+        last_ts_us = -1
+
+        for i in range(n_frames):
+            t_f = t0 + i / float(fps)
+            lo = int(np.searchsorted(t_imu, t_f - half_win, side="left"))
+            hi = int(np.searchsorted(t_imu, t_f + half_win, side="right"))
+            if hi > lo:
+                a_win = a_cam_all[lo:hi].mean(axis=0)
+            else:
+                idx_n = min(max(lo, 0), len(t_imu) - 1)
+                a_win = a_cam_all[idx_n]
+            if n_mats > 0:
+                Rm = np.asarray(stab_mats[min(i, n_mats - 1)], dtype=np.float64)
+                a_stab_cam[i] = Rm.T @ a_win
+            else:
+                a_stab_cam[i] = a_win
+
+        a_lin = a_stab_cam - np.median(a_stab_cam, axis=0, keepdims=True)
+        g_mag = np.linalg.norm(a_lin, axis=1)
+        g_stats = {
+            "g_rms": float(np.sqrt(np.mean(g_mag * g_mag))),
+            "g_peak": float(np.max(g_mag)),
+        }
+
+        a_stab_imu = a_stab_cam @ A_map.T
+        for i in range(n_frames):
+            ts_us = int(round((t0 + i / float(fps)) * 1e6))
+            if ts_us <= last_ts_us:
+                ts_us = last_ts_us + 1
+            last_ts_us = ts_us
+            ax, ay, az = float(a_stab_imu[i, 0]), float(a_stab_imu[i, 1]), float(a_stab_imu[i, 2])
+            rec = struct.pack("<HBBQ6f", 34, 0, 0, ts_us, ax, ay, az, 0.0, 0.0, 0.0)
+            records.append((ts_us, 0, rec))
+
+    records.sort(key=lambda r: (r[0], r[1]))
+    out_bytes = b"".join(r[2] for r in records)
+    return out_bytes, g_stats
+
+
+def build_telemetry_vdoc(imu_map="-y,x,z", fps=30.0):
+    """Build self-documenting UTF-8 JSON schema for moov/udta/vdoc alongside bmdt."""
+    doc = {
+        "format": "VuzeXR-bmdt-TLV-stabilized-v1",
+        "endian": "little",
+        "record_hdr": "<HBB (length, rtype, ch); record_size = 2 + length",
+        "r0": "<Q6f (ts_us, ax, ay, az [g, stabilized frame], gx=0, gy=0, gz=0) @ ~30Hz",
+        "r2": "<Q2f3IH (ts_us, shutter_s, fper_s, wr, wg, wb, iso) @ ~30Hz (ch 0 & 1)",
+        "r3": "<Qf (ts_us, temp_C) @ ~1Hz",
+        "imu_map": str(imu_map),
+        "source_fps": round(float(fps), 3),
+        "other_udta_atoms": ["slno (camera serial ASCII)", "scfg (180 or 360 ASCII)"],
+        "spec_url": "https://github.com/hgabor47/vuzexr_cuda_render",
+    }
+    return json.dumps(doc, indent=2).encode("utf-8")
 
 
 def parse_bmdt_imu(bmdt_bytes): # kompatibilitasi wrapper (t, gyro, acc)
@@ -1665,7 +1763,7 @@ def _read_box_hdr(buf, pos, limit=None):
     return sz, bt, hdr
 
 
-def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono", is_180=None): # streamelt Spatial Media v2 (st3d + sv3d/equi) MP4 iras
+def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono", is_180=None, udta_atoms=None): # streamelt Spatial Media v2 (st3d + sv3d/equi) + optionalis udta atomok MP4 iras
     mode_map = {"mono": 0, "top-bottom": 1, "left-right": 2}
     if stereo_mode not in mode_map:
         raise ValueError(f"Ismeretlen stereo_mode: {stereo_mode!r}")
@@ -1799,6 +1897,47 @@ def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono", is_180=None): # streamel
             struct.pack_into(">I", moov, bpos, new_sz)
 
     moov[child_start:se_end] = new_children
+
+    if udta_atoms:
+        udta_items = [(k, v) for k, v in udta_atoms.items() if v]
+        if udta_items:
+            replace_types = {k for k, _ in udta_items}
+            add_udta = b"".join(_mp4_box(k, v) for k, v in udta_items)
+            udta_box = find_child(moov, moov_hdr, len(moov), b"udta")
+            if udta_box is not None:
+                u_pos, u_sz, u_hdr = udta_box
+                u_end = u_pos + u_sz
+                kept_udta = bytearray()
+                up = u_pos + u_hdr
+                while up + 8 <= u_end:
+                    uinfo = _read_box_hdr(moov, up, u_end)
+                    if uinfo is None:
+                        kept_udta.extend(moov[up:u_end])
+                        break
+                    ucsz, ucbt, _ = uinfo
+                    if ucbt not in replace_types:
+                        kept_udta.extend(moov[up:up + ucsz])
+                    up += ucsz
+                new_udta_payload = bytes(kept_udta) + add_udta
+                new_udta_sz = u_hdr + len(new_udta_payload)
+                if u_hdr == 16:
+                    struct.pack_into(">Q", moov, u_pos + 8, new_udta_sz)
+                else:
+                    if new_udta_sz > 0xFFFFFFFF:
+                        raise RuntimeError("A 32-bites udta box meret tulcsordulna.")
+                    struct.pack_into(">I", moov, u_pos, new_udta_sz)
+                moov[u_pos + u_hdr:u_end] = new_udta_payload
+            else:
+                moov.extend(_mp4_box(b"udta", add_udta))
+            new_moov_sz = len(moov)
+            if moov_hdr == 16:
+                struct.pack_into(">Q", moov, 8, new_moov_sz)
+            else:
+                if new_moov_sz > 0xFFFFFFFF:
+                    raise RuntimeError("A 32-bites moov box meret tulcsordulna.")
+                struct.pack_into(">I", moov, 0, new_moov_sz)
+
+    delta = len(moov) - old_moov_len
     old_moov_end = moov_pos + old_moov_len
     moov_before_mdat = (mdat_pos is not None and moov_pos < mdat_pos)
 
@@ -1878,32 +2017,49 @@ def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono", is_180=None): # streamel
         raise
 
 
-def apply_spatial_metadata(mp4_path, stereo_mode="left-right"): # VLC- es Quest 3-kompatibilis Spatial Media v1 + v2 metadata beleirasa
-    mode_map = {"mono": 0, "top-bottom": 1, "left-right": 2}
-    if stereo_mode in mode_map:
-        inject_mp4_spatial_v2(mp4_path, stereo_mode=stereo_mode)
-        bounds_note = ", 180 bounds" if stereo_mode == "left-right" else ""
-        print(f"Spatial Media v2 (st3d={mode_map[stereo_mode]} + sv3d/equi{bounds_note}) beleirva: {mp4_path}")
-
+def apply_spatial_metadata(mp4_path, stereo_mode="left-right", udta_atoms=None, meta_tags=None): # VLC- es Quest 3-kompatibilis Spatial Media v1 + v2 + Vuze telemetry metadata beleirasa
     exiftool = shutil.which("exiftool") or shutil.which("exiftool.exe")
-    if not exiftool:
-        print("FIGYELEM: exiftool nem talalhato a PATH-ban, XMP metadata kihagyva.")
-        return
-
-    proj_type = "half_equirectangular" if stereo_mode == "left-right" else "equirectangular"
-    cmd = [
-        exiftool, "-overwrite_original", "-n", "-api", "largefilesupport",
-        "-XMP-GSpherical:Spherical=true",
-        "-XMP-GSpherical:Stitched=true",
-        f"-XMP-GSpherical:StereoMode={stereo_mode}",
-        f"-XMP-GSpherical:ProjectionType={proj_type}",
-        mp4_path,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode == 0:
-        print(f"Spatial metadata beleirva ({stereo_mode}, {proj_type}, VLC/Quest 3-kompatibilis): {mp4_path}")
+    if exiftool:
+        proj_type = "half_equirectangular" if stereo_mode == "left-right" else "equirectangular"
+        cmd = [
+            exiftool, "-overwrite_original", "-n", "-api", "largefilesupport",
+            "-XMP-GSpherical:Spherical=true",
+            "-XMP-GSpherical:Stitched=true",
+            f"-XMP-GSpherical:StereoMode={stereo_mode}",
+            f"-XMP-GSpherical:ProjectionType={proj_type}",
+        ]
+        if meta_tags:
+            cmd += [
+                "-XMP-tiff:Make=Humaneyes",
+                "-XMP-tiff:Model=Vuze XR",
+                "-XMP-xmp:CreatorTool=vuze_cuda_render",
+            ]
+            if meta_tags.get("serial"):
+                cmd.append(f"-XMP-exifEX:SerialNumber={meta_tags['serial']}")
+                cmd.append(f"-XMP-aux:SerialNumber={meta_tags['serial']}")
+            if meta_tags.get("comment"):
+                cmd.append(f"-QuickTime:Comment={meta_tags['comment']}")
+                cmd.append(f"-XMP-dc:Description={meta_tags['comment']}")
+        cmd.append(mp4_path)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            print(f"Spatial metadata beleirva ({stereo_mode}, {proj_type}, VLC/Quest 3-kompatibilis): {mp4_path}")
+        else:
+            print(f"FIGYELEM: exiftool hiba ({res.stderr.strip()}), XMP metadata kihagyva.")
     else:
-        print(f"FIGYELEM: exiftool hiba ({res.stderr.strip()}), XMP metadata kihagyva.")
+        print("FIGYELEM: exiftool nem talalhato a PATH-ban, XMP metadata kihagyva.")
+
+    # Binary Spatial Media v2 (st3d + sv3d/equi) es moov/udta atomok az exiftool utan, hogy ne torolje oket
+    mode_map = {"mono": 0, "top-bottom": 1, "left-right": 2}
+    if stereo_mode in mode_map or udta_atoms:
+        inject_mp4_spatial_v2(
+            mp4_path,
+            stereo_mode=(stereo_mode if stereo_mode in mode_map else "left-right"),
+            udta_atoms=udta_atoms,
+        )
+        if stereo_mode in mode_map:
+            bounds_note = ", 180 bounds" if stereo_mode == "left-right" else ""
+            print(f"Spatial Media v2 (st3d={mode_map[stereo_mode]} + sv3d/equi{bounds_note}) beleirva: {mp4_path}")
 
 
 def _put_with_stop(q, item, stop_event):
@@ -1954,6 +2110,42 @@ def writer_worker(enc, q_out, stop_event, err_box, out_slots_np=None, q_free=Non
         stop_event.set()
 
 
+_ENCODER_CACHE = {}
+
+
+def _select_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _ffmpeg_has_encoder(enc_name):
+    if enc_name in _ENCODER_CACHE:
+        return _ENCODER_CACHE[enc_name]
+    ok = False
+    try:
+        out = subprocess.check_output(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+        ok = (enc_name in out)
+    except Exception:
+        ok = False
+    _ENCODER_CACHE[enc_name] = ok
+    return ok
+
+
+def _double_fps_str(fps_str):
+    if "/" in str(fps_str):
+        num, den = map(int, str(fps_str).split("/"))
+        return f"{num * 2}/{den}"
+    return f"{float(fps_str) * 2.0:.6f}"
+
+
 def render_vuze(
     mp4_path,
     out_path,
@@ -1982,6 +2174,8 @@ def render_vuze(
     mask_expand=36.0,
     stereo_vfix=1,
     auto_wb=1,
+    interp=False,
+    interp_scale=0.5,
     cancel_event=None,
 ): # optimalizalt batch-elt CUDA + 10-bit NVENC pipeline
     if eye_size <= 0 or eye_size % 2 != 0:
@@ -1996,10 +2190,14 @@ def render_vuze(
     if seam_align_stride < 1:
         raise ValueError(f"A --seam-align-stride erteknek >= 1 egesz szamnak kell lennie, kapott: {seam_align_stride}")
 
-    use_cuda = torch.cuda.is_available()
-    device = torch.device("cuda" if use_cuda else "cpu")
-    if not use_cuda:
-        print("FIGYELEM: CUDA nem elerheto, CPU dekodolas + libx265 enkoder hasznalata.")
+    device = _select_device()
+    use_cuda = (device.type == "cuda")
+    use_mps = (device.type == "mps")
+    grid_mode = "bilinear" if use_mps else "bicubic"
+    if use_mps:
+        print("Apple Silicon MPS GPU aktiv.")
+    elif not use_cuda:
+        print("FIGYELEM: CUDA/MPS nem elerheto, CPU dekodolas + libx265 enkoder hasznalata.")
 
     atoms = extract_vuze_atoms(mp4_path)
     cam_set = parse_opencv_yaml(atoms["cali"])
@@ -2161,6 +2359,16 @@ def render_vuze(
             "-multipass", "qres", "-spatial-aq", "1", "-aq-strength", "8",
             "-temporal-aq", "1", "-rc-lookahead", "32", "-b_ref_mode", "middle",
         ]
+    elif sys.platform == "darwin" and _ffmpeg_has_encoder("hevc_videotoolbox"):
+        vt_q = max(25, min(90, int(round(100 - cq * 1.8))))
+        if bit10:
+            in_pix_fmt = "p010le"
+            out_pix_fmt = "p010le"
+            v_enc_args = ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-q:v", str(vt_q), "-tag:v", "hvc1"]
+        else:
+            in_pix_fmt = "yuv420p"
+            out_pix_fmt = "yuv420p"
+            v_enc_args = ["-c:v", "hevc_videotoolbox", "-q:v", str(vt_q), "-tag:v", "hvc1"]
     else:
         if bit10:
             in_pix_fmt = "yuv420p10le"
@@ -2171,21 +2379,32 @@ def render_vuze(
             out_pix_fmt = "yuv420p"
             v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq)]
 
+    interpolator = None
+    out_fps_str = fps_str
+    interp_info = ""
+    if bool(interp):
+        from vuze_rife import RifeInterpolator
+        print(f"RIFE v4.25 2x FPS interpolator betoltese (scale={interp_scale})...")
+        interpolator = RifeInterpolator(device, is_360=is_360, flow_scale=interp_scale)
+        out_fps_str = _double_fps_str(fps_str)
+        interp_info = f" | 2x FPS=RIFE v4.25 (scale={interp_scale}, {out_fps_str})"
+
     seam_info = ""
     if is_360 and seam_align:
         seam_info = " | SeamAlign=stride 1 (minden frame)" if seam_align_stride == 1 else f" | SeamAlign=stride {seam_align_stride}"
     print(
         f"Pipeline: {'10-bit' if bit10 else '8-bit'} ({in_pix_fmt}) | "
-        f"Denoise={denoise:.2f} | CAS sharpen={sharpen:.2f} | Rolling shutter={rs_ms:.1f} ms | fps={fps_str}{seam_info}"
+        f"Denoise={denoise:.2f} | CAS sharpen={sharpen:.2f} | Rolling shutter={rs_ms:.1f} ms | fps={out_fps_str}{seam_info}{interp_info}"
     )
 
     enc = subprocess.Popen(
         [
             "ffmpeg", "-y", "-v", "error",
             "-f", "rawvideo", "-pix_fmt", in_pix_fmt,
-            "-s", f"{out_w}x{out_h}", "-r", fps_str,
+            "-s", f"{out_w}x{out_h}", "-r", out_fps_str,
             "-i", "-", "-i", mp4_path,
             "-map", "0:v:0", "-map", audio_map,
+            "-map_metadata", "1",
         ] + v_enc_args + [
             "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709",
             "-pix_fmt", out_pix_fmt, "-c:a", "copy", out_path,
@@ -2204,7 +2423,7 @@ def render_vuze(
     out_numel = out_w * out_h * 3 // 2
     out_dtype = torch.uint16 if bit10 else torch.uint8
     if use_cuda:
-        n_out_slots = 6
+        n_out_slots = 8 if interpolator is not None else 6
         out_slots = [torch.empty(out_numel, dtype=out_dtype, pin_memory=True) for _ in range(n_out_slots)]
         out_slots_np = [s.numpy() for s in out_slots]
         q_free = queue.Queue(maxsize=n_out_slots)
@@ -2215,7 +2434,7 @@ def render_vuze(
         out_slots = out_slots_np = q_free = copy_stream = None
 
     q_in = queue.Queue(maxsize=4)
-    q_out = queue.Queue(maxsize=6)
+    q_out = queue.Queue(maxsize=(8 if interpolator is not None else 6))
     stop_event = threading.Event()
     err_box = []
 
@@ -2247,6 +2466,7 @@ def render_vuze(
     if not is_360 and bool(stereo_vfix):
         stereo_vfixer = StereoVerticalFixer(eye_size, eye_size, device, stride=4, ema_alpha=0.25, swap_eyes=swap_eyes)
         print("180 SBS fuggoleges sztereo korrekcio: aktiv (stride=4)")
+    wb_gains = None
     wb_mat_yuv = None
     if bool(auto_wb):
         wb_gains = estimate_video_wb_gains(mp4_path, left_eye["stream_idx"], duration, iso_val=iso_med)
@@ -2255,6 +2475,81 @@ def render_vuze(
             print(f"Auto WB: gain=(R={wb_gains[0]:.3f}, G={wb_gains[1]:.3f}, B={wb_gains[2]:.3f})")
         else:
             print("Auto WB: semleges kep (korrekcio nem szukseges)")
+
+    out_frames = 0
+
+    def _emit_frame(y_batch, uv_batch):
+        nonlocal out_frames
+        if is_360:
+            sbs_y = y_batch[0, 0]
+            sbs_u = uv_batch[0, 0]
+            sbs_v = uv_batch[0, 1]
+        else:
+            sbs_y = torch.cat([y_batch[0, 0], y_batch[1, 0]], dim=1)
+            sbs_u = torch.cat([uv_batch[0, 0], uv_batch[1, 0]], dim=1)
+            sbs_v = torch.cat([uv_batch[0, 1], uv_batch[1, 1]], dim=1)
+
+        # Non-mutating clamp so cached RIFE prev_y/prev_uv tensors are never altered in-place
+        if in_pix_fmt == "p010le":
+            if use_cuda:
+                y10 = (torch.round(sbs_y.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
+                u10 = (torch.round(sbs_u.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
+                v10 = (torch.round(sbs_v.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
+                uv10 = torch.stack([u10, v10], dim=-1)
+                out_gpu = torch.cat([y10.reshape(-1), uv10.reshape(-1)])
+            else:
+                # MPS/CPU safe packing (avoid uint16 cast on MPS)
+                y10 = torch.round(sbs_y.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6
+                u10 = torch.round(sbs_u.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6
+                v10 = torch.round(sbs_v.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6
+                uv10 = torch.stack([u10, v10], dim=-1)
+                out_gpu = torch.cat([y10.reshape(-1), uv10.reshape(-1)])
+        elif in_pix_fmt == "yuv420p10le":
+            if use_cuda:
+                y10 = torch.round(sbs_y.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.uint16)
+                u10 = torch.round(sbs_u.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.uint16)
+                v10 = torch.round(sbs_v.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.uint16)
+                out_gpu = torch.cat([y10.reshape(-1), u10.reshape(-1), v10.reshape(-1)])
+            else:
+                y10 = torch.round(sbs_y.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
+                u10 = torch.round(sbs_u.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
+                v10 = torch.round(sbs_v.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
+                out_gpu = torch.cat([y10.reshape(-1), u10.reshape(-1), v10.reshape(-1)])
+        else:
+            y8 = sbs_y.clamp(0.0, 255.0).to(torch.uint8)
+            u8 = sbs_u.clamp(0.0, 255.0).to(torch.uint8)
+            v8 = sbs_v.clamp(0.0, 255.0).to(torch.uint8)
+            out_gpu = torch.cat([y8.reshape(-1), u8.reshape(-1), v8.reshape(-1)])
+
+        if use_cuda:
+            ev_comp = torch.cuda.Event()
+            ev_comp.record()
+            slot = None
+            while not stop_event.is_set():
+                try:
+                    slot = q_free.get(timeout=0.5)
+                    break
+                except queue.Empty:
+                    continue
+            if slot is None:
+                return False
+            with torch.cuda.stream(copy_stream):
+                copy_stream.wait_event(ev_comp)
+                out_gpu.record_stream(copy_stream)
+                out_slots[slot].copy_(out_gpu, non_blocking=True)
+                ev_copy = torch.cuda.Event()
+                ev_copy.record(copy_stream)
+            if not _put_with_stop(q_out, (slot, ev_copy), stop_event):
+                q_free.put(slot)
+                return False
+        else:
+            out_np = out_gpu.cpu().numpy()
+            if in_pix_fmt in ("p010le", "yuv420p10le") and out_np.dtype != np.uint16:
+                out_np = out_np.astype(np.uint16, copy=False)
+            if not _put_with_stop(q_out, out_np, stop_event):
+                return False
+        out_frames += 1
+        return True
 
     try:
         with torch.no_grad():
@@ -2340,10 +2635,10 @@ def render_vuze(
                     else:
                         g_y_b, g_uv_b, w0_y, w1_y, valid_y, v0_y, v1_y, m0_y, m1_y, w0_uv, w1_uv, valid_uv, m0_uv, m1_uv, m0_uv_f32, m1_uv_f32, mc0_y, mc1_y, mc0_uv, mc1_uv, mc0_uv_f32, mc1_uv_f32, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv, ov_uv_f, ov_cnt = g360_cache
 
-                    ey = F.grid_sample(y, g_y_b, mode="bicubic", padding_mode="zeros", align_corners=False).to(pix_dtype)
+                    ey = F.grid_sample(y, g_y_b, mode=grid_mode, padding_mode="zeros", align_corners=False).to(pix_dtype)
                     y0, y1 = ey[0:1], ey[1:2]
 
-                    uv_mode = "bicubic" if sharpen > 0.0 else "bilinear"
+                    uv_mode = "bilinear" if use_mps else ("bicubic" if sharpen > 0.0 else "bilinear")
                     euv = F.grid_sample(uv, g_uv_b, mode=uv_mode, padding_mode="zeros", align_corners=False)
                     if uv_mode == "bicubic":
                         euv = euv.clamp(-128.0, 127.0)
@@ -2449,9 +2744,7 @@ def render_vuze(
                     if sharpen > 0.0:
                         out_y = cas_sharpen_luma(out_y, valid_y, sharpen)
 
-                    sbs_y = out_y[0, 0]
-                    sbs_u = out_uv[0, 0]
-                    sbs_v = out_uv[0, 1]
+                    cur_y, cur_uv = out_y, out_uv
                 else:
                     if mode != "none" or rs_rotvecs is not None or g_y is None:
                         Rm = stab_mats[min(idx, len(stab_mats) - 1)]
@@ -2465,11 +2758,11 @@ def render_vuze(
                             g_y = project_fisheye_grids_batched(dirs_y, cam_params, src_w, src_h, Rm_gpu, rs_gpu)
                             g_uv = project_fisheye_grids_batched(dirs_uv, cam_params, src_w, src_h, Rm_gpu, rs_gpu)
 
-                    ey = F.grid_sample(y, g_y, mode="bicubic", padding_mode="zeros", align_corners=False).to(pix_dtype)
+                    ey = F.grid_sample(y, g_y, mode=grid_mode, padding_mode="zeros", align_corners=False).to(pix_dtype)
                     valid_y = (g_y[..., 0] > -1.5).unsqueeze(1) if (denoise > 0.0 or sharpen > 0.0) else None
                     if denoise > 0.0:
                         ey = bilateral_denoise(ey, valid_y, denoise, is_chroma=False)
-                    uv_mode = "bicubic" if sharpen > 0.0 else "bilinear"
+                    uv_mode = "bilinear" if use_mps else ("bicubic" if sharpen > 0.0 else "bilinear")
                     euv = F.grid_sample(uv, g_uv, mode=uv_mode, padding_mode="zeros", align_corners=False)
                     if uv_mode == "bicubic":
                         euv = euv.clamp(-128.0, 127.0)
@@ -2490,51 +2783,20 @@ def render_vuze(
                     if sharpen > 0.0:
                         ey = cas_sharpen_luma(ey, valid_y, sharpen)
 
-                    sbs_y = torch.cat([ey[0, 0], ey[1, 0]], dim=1)
-                    sbs_u = torch.cat([euv[0, 0], euv[1, 0]], dim=1)
-                    sbs_v = torch.cat([euv[0, 1], euv[1, 1]], dim=1)
-                if in_pix_fmt == "p010le":
-                    # Pontos 8->10 bit skala (*4.0 -> neutralis chroma 128.0 * 4 = 512; FP16-ban 1023 pontos!)
-                    y10 = (torch.round(sbs_y.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
-                    u10 = (torch.round(sbs_u.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
-                    v10 = (torch.round(sbs_v.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.int32) << 6).to(torch.uint16)
-                    uv10 = torch.stack([u10, v10], dim=-1)
-                    out_gpu = torch.cat([y10.reshape(-1), uv10.reshape(-1)])
-                elif in_pix_fmt == "yuv420p10le":
-                    y10 = torch.round(sbs_y.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.uint16)
-                    u10 = torch.round(sbs_u.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.uint16)
-                    v10 = torch.round(sbs_v.clamp_(0.0, 255.75) * 4.0).clamp_(0.0, 1023.0).to(torch.uint16)
-                    out_gpu = torch.cat([y10.reshape(-1), u10.reshape(-1), v10.reshape(-1)])
-                else:
-                    y8 = sbs_y.clamp_(0.0, 255.0).to(torch.uint8)
-                    u8 = sbs_u.clamp_(0.0, 255.0).to(torch.uint8)
-                    v8 = sbs_v.clamp_(0.0, 255.0).to(torch.uint8)
-                    out_gpu = torch.cat([y8.reshape(-1), u8.reshape(-1), v8.reshape(-1)])
+                    cur_y, cur_uv = ey, euv
 
-                if use_cuda:
-                    ev_comp = torch.cuda.Event()
-                    ev_comp.record()
-                    slot = None
-                    while not stop_event.is_set():
-                        try:
-                            slot = q_free.get(timeout=0.5)
-                            break
-                        except queue.Empty:
-                            continue
-                    if slot is None:
+                if interpolator is None:
+                    if not _emit_frame(cur_y, cur_uv):
                         break
-                    with torch.cuda.stream(copy_stream):
-                        copy_stream.wait_event(ev_comp)
-                        out_gpu.record_stream(copy_stream)
-                        out_slots[slot].copy_(out_gpu, non_blocking=True)
-                        ev_copy = torch.cuda.Event()
-                        ev_copy.record(copy_stream)
-                    if not _put_with_stop(q_out, (slot, ev_copy), stop_event):
-                        q_free.put(slot)
+                elif idx == 0:
+                    interpolator.prime(cur_y, cur_uv)
+                    if not _emit_frame(cur_y, cur_uv):
                         break
                 else:
-                    out_np = out_gpu.cpu().numpy()
-                    if not _put_with_stop(q_out, out_np, stop_event):
+                    mid_y, mid_uv = interpolator.step(cur_y, cur_uv)
+                    if not _emit_frame(mid_y, mid_uv):
+                        break
+                    if not _emit_frame(cur_y, cur_uv):
                         break
 
                 idx += 1
@@ -2542,6 +2804,8 @@ def render_vuze(
                     print(f"Renderelve: {idx}/{nb_frames} kepkocka")
 
         if normal_eof and not stop_event.is_set():
+            if interpolator is not None and idx > 0 and interpolator.prev_y is not None:
+                _emit_frame(interpolator.prev_y, interpolator.prev_uv)
             _put_with_stop(q_out, None, stop_event)
     finally:
         if not normal_eof or err_box:
@@ -2579,9 +2843,66 @@ def render_vuze(
 
     if is_360 and seam_align and idx > 0:
         print(f"360 lokalis varrat-igazitas: {seam_computed_cnt}/{idx} kepkockan szamolva (stride={seam_align_stride})")
+    if interpolator is not None:
+        print(
+            f"RIFE v4.25 2x FPS: {interpolator.interp_count} interpolalt, "
+            f"{interpolator.cut_count} vagas, {interpolator.static_count} statikus -> {out_frames} kepkocka"
+        )
     stereo_mode = "mono" if is_360 else "left-right"
-    apply_spatial_metadata(out_path, stereo_mode)
-    print(f"Kesz: {out_path} ({idx} kepkocka)")
+    udta_atoms = {}
+    g_stats = None
+    if atoms.get("bmdt") and bmdt_info is not None:
+        stab_bmdt, g_stats = build_stabilized_bmdt(
+            atoms["bmdt"], bmdt_info, stab_mats, (idx if idx > 0 else nb_frames), fps, imu_map=imu_map
+        )
+        if stab_bmdt:
+            udta_atoms[b"bmdt"] = stab_bmdt
+            udta_atoms[b"vdoc"] = build_telemetry_vdoc(imu_map=imu_map, fps=fps)
+    if atoms.get("slno"):
+        udta_atoms[b"slno"] = atoms["slno"]
+    if atoms.get("scfg"):
+        udta_atoms[b"scfg"] = atoms["scfg"]
+
+    parts = ["2D 360" if is_360 else "3D 180 SBS"]
+    if bmdt_info is not None:
+        if bmdt_info.get("iso_med") is not None:
+            imin, imax = bmdt_info.get("iso_min"), bmdt_info.get("iso_max")
+            if imin is not None and imax is not None:
+                parts.append(f"ISO={bmdt_info['iso_med']:.0f}({imin:.0f}-{imax:.0f})")
+            else:
+                parts.append(f"ISO={bmdt_info['iso_med']:.0f}")
+        if bmdt_info.get("shutter_ms") is not None:
+            parts.append(f"Shutter={bmdt_info['shutter_ms']:.1f}ms")
+        if bmdt_info.get("temp_range") is not None:
+            t0_c, t1_c = bmdt_info["temp_range"]
+            parts.append(f"Temp={t0_c:.1f}-{t1_c:.1f}C")
+    if g_stats is not None:
+        parts.append(f"G-shake=rms {g_stats['g_rms']:.3f}g/peak {g_stats['g_peak']:.3f}g")
+    parts.append(f"stab={mode}")
+    if wb_gains is not None:
+        parts.append(f"auto-wb=({wb_gains[0]:.3f},{wb_gains[1]:.3f},{wb_gains[2]:.3f})")
+    parts.append(f"denoise={denoise:.2f}")
+    parts.append(f"sharpen={sharpen:.2f}")
+    if stereo_vfixer is not None:
+        parts.append("stereo-vfix=1")
+    if repair_states is not None or temporal_states is not None or any(m is not None for m in raw_masks_360):
+        parts.append("lens-repair=on")
+    if interpolator is not None:
+        parts.append(f"RIFE-v4.25=2x({out_fps_str})")
+    if b"bmdt" in udta_atoms:
+        parts.append("udta:bmdt=VuzeXR-TLV(r0:30Hz-stab-acc/0gyro,r2:30Hz-iso/shut/wb,r3:1Hz-temp)")
+        parts.append("udta:vdoc=json-schema")
+        parts.append("https://github.com/hgabor47/vuzexr_cuda_render")
+    meta_tags = {
+        "serial": serial,
+        "comment": "vuze_cuda_render | " + " | ".join(parts),
+    }
+
+    apply_spatial_metadata(out_path, stereo_mode, udta_atoms=(udta_atoms or None), meta_tags=meta_tags)
+    if udta_atoms:
+        tel_bytes = sum(len(v) for v in udta_atoms.values())
+        print(f"Vuze telemetry (bmdt 30Hz + vdoc + slno + scfg) megorizve: {tel_bytes / 1024.0:.1f} KB")
+    print(f"Kesz: {out_path} ({out_frames} kepkocka)")
 
 
 def _rgb_to_yuv709(rgb):
@@ -2621,7 +2942,8 @@ def _level_equirect_jpg(rgb_t, is_360, pitch_deg, roll_deg):
         gx = 2.0 * (u_wrap / Wp) - 1.0
         gy = 2.0 * (0.5 - lat / math.pi) - 1.0
         grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
-        out = F.grid_sample(src_pad, grid, mode="bicubic", padding_mode="border", align_corners=False).clamp(0.0, 255.0)
+        gmode = "bilinear" if rgb_t.device.type == "mps" else "bicubic"
+        out = F.grid_sample(src_pad, grid, mode=gmode, padding_mode="border", align_corners=False).clamp(0.0, 255.0)
         return out, None
     else:
         dirs = build_base_dirs_180(W, H, device)
@@ -2633,7 +2955,8 @@ def _level_equirect_jpg(rgb_t, is_360, pitch_deg, roll_deg):
         gy = 2.0 * (0.5 - lat / math.pi) - 1.0
         oob = torch.tensor(-2.0, device=device, dtype=torch.float32)
         grid = torch.stack([torch.where(valid, gx, oob), torch.where(valid, gy, oob)], dim=-1).unsqueeze(0).expand(2, -1, -1, -1)
-        out = F.grid_sample(rgb_t, grid, mode="bicubic", padding_mode="zeros", align_corners=False).clamp(0.0, 255.0)
+        gmode = "bilinear" if rgb_t.device.type == "mps" else "bicubic"
+        out = F.grid_sample(rgb_t, grid, mode=gmode, padding_mode="zeros", align_corners=False).clamp(0.0, 255.0)
         return out, valid.unsqueeze(0).unsqueeze(0).expand(2, 1, -1, -1)
 
 
@@ -2657,8 +2980,8 @@ def render_vuze_jpg(
     if denoise is not None and not (0.0 <= denoise <= 1.0):
         raise ValueError(f"A --denoise erteknek 0.0 es 1.0 kozott kell lennie, kapott: {denoise}")
 
-    use_cuda = torch.cuda.is_available()
-    device = torch.device("cuda" if use_cuda else "cpu")
+    device = _select_device()
+    use_cuda = (device.type == "cuda")
     pix_dtype = torch.float16 if use_cuda else torch.float32
 
     meta = read_jpg_metadata(jpg_path)
@@ -2840,6 +3163,8 @@ if __name__ == "__main__":
     ap.add_argument("--northlock", type=int, choices=[0, 1], default=1, help="360 mod: iranytartas / World Lock (1=be [alap], 0=ki / koveto svenk)")
     ap.add_argument("--stereo-vfix", type=int, choices=[0, 1], default=1, help="180 SBS mod: 4 sarok + horizont fuggoleges sztereo korrekcio (1=be [alap], 0=ki)")
     ap.add_argument("--auto-wb", type=int, choices=[0, 1], default=1, help="Automata feheregyensuly (WB) korrekcio (1=be [alap], 0=ki)")
+    ap.add_argument("--interp", type=int, choices=[0, 1], default=0, help="2x FPS AI interpolacio (RIFE v4.25, MIT; 1=be [~24 MB egyszeri letoltes], 0=ki [alap])")
+    ap.add_argument("--interp-scale", type=float, choices=[0.25, 0.5], default=0.5, help="RIFE optikai aramlas skala (0.5=legjobb minoseg [alap], 0.25=gyorsabb)")
     ap.add_argument("--tag-only", choices=["mono", "left-right"], default=None, help="Csak VLC-kompatibilis spatial metadata beleirasa (rendereles nelkul)")
     args = ap.parse_args()
     want_ui = (args.ui == 1) or (args.ui is None and not args.input and not args.tag_only)
@@ -2899,7 +3224,8 @@ if __name__ == "__main__":
                     _scfg = extract_vuze_atoms(inp).get("scfg", b"180").decode("ascii", errors="ignore").strip()
                 except Exception:
                     _scfg = "180"
-                suffix = "_360_hevc.mp4" if _scfg == "360" else "_180_SBS_hevc.mp4"
+                fps_tag = "_60fps" if args.interp else ""
+                suffix = f"_360{fps_tag}_hevc.mp4" if _scfg == "360" else f"_180_SBS{fps_tag}_hevc.mp4"
                 out = os.path.splitext(inp)[0] + suffix
             render_vuze(
                 inp,
@@ -2929,4 +3255,6 @@ if __name__ == "__main__":
                 mask_expand=args.mask_expand,
                 stereo_vfix=args.stereo_vfix,
                 auto_wb=args.auto_wb,
+                interp=bool(args.interp),
+                interp_scale=args.interp_scale,
             )

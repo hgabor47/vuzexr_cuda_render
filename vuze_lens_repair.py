@@ -17,6 +17,14 @@ import yaml
 import torch
 import torch.nn.functional as F
 
+def _select_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 def get_app_dir():
     env_dir = os.environ.get("VUZE_APP_DIR")
     if env_dir:
@@ -713,7 +721,8 @@ def warp_eye_to_roi(strip_hlth, x_off, y_off, dx_map, dy_map):
     gx = 2.0 * ((sx + 0.5) / Ws) - 1.0
     gy = 2.0 * ((sy + 0.5) / Hs) - 1.0
     grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)
-    return F.grid_sample(strip_hlth, grid, mode="bicubic", padding_mode="border", align_corners=False).clamp(0.0, 255.0)
+    gmode = "bilinear" if strip_hlth.device.type == "mps" else "bicubic"
+    return F.grid_sample(strip_hlth, grid, mode=gmode, padding_mode="border", align_corners=False).clamp(0.0, 255.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1548,7 +1557,8 @@ def _match_tangent_pair(
     gx_w = 2.0 * ((pad_t + ctx["xx_256"] + dx_m + 0.5) / p_src_f) - 1.0
     gy_w = 2.0 * ((pad_t + ctx["yy_256"] + dy_m + 0.5) / p_src_f) - 1.0
     grid_w = torch.stack([gx_w, gy_w], dim=-1).unsqueeze(0)
-    w_y = F.grid_sample(src_y, grid_w, mode="bicubic", padding_mode="border", align_corners=False).clamp(0.0, 255.0)
+    gmode = "bilinear" if src_y.device.type == "mps" else "bicubic"
+    w_y = F.grid_sample(src_y, grid_w, mode=gmode, padding_mode="border", align_corners=False).clamp(0.0, 255.0)
     w_m = F.grid_sample(src_m, grid_w, mode="bilinear", padding_mode="border", align_corners=False)
 
     clean_don = (w_m < 0.08).float()
@@ -1860,8 +1870,9 @@ def prepare_360_temporal_donors(
                     w0_y = F.interpolate(w0_uv, scale_factor=2, mode="bilinear", align_corners=False)
                     w1_y = F.interpolate(w1_uv, scale_factor=2, mode="bilinear", align_corners=False)
 
-                    ey = F.grid_sample(torch.cat([y0_s, y1_s], dim=0), g_y_b, mode="bicubic", padding_mode="zeros", align_corners=False)
-                    euv = F.grid_sample(torch.cat([u0_s, u1_s], dim=0), g_uv_b, mode="bicubic", padding_mode="zeros", align_corners=False).clamp(-128.0, 127.0) + 128.0
+                    gmode = "bilinear" if y0_s.device.type == "mps" else "bicubic"
+                    ey = F.grid_sample(torch.cat([y0_s, y1_s], dim=0), g_y_b, mode=gmode, padding_mode="zeros", align_corners=False)
+                    euv = F.grid_sample(torch.cat([u0_s, u1_s], dim=0), g_uv_b, mode=gmode, padding_mode="zeros", align_corners=False).clamp(-128.0, 127.0) + 128.0
                     y0_e, y1_e = ey[0:1], ey[1:2]
                     uv0_e, uv1_e = euv[0:1], euv[1:2]
 
@@ -2467,7 +2478,7 @@ def _shift_mask_tensor(mask_t, sx, sy):
 
 def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, strength=1.15, out_dir=None, ref_eye_size=None, append=False):
     """Calibrate lens defect mask and profile JSON from MP4 and/or 3D 180 SBS JPG files."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = _select_device()
     if not inputs:
         raise ValueError("Nincs bemeneti fajl a kalibraciohoz.")
 
@@ -2856,7 +2867,7 @@ def repair_180_jpg_rgb(rgb_u8, meta, prof, device, strength_mult=1.0, seed_overr
 
 
 def cmd_repair_jpg(args):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = _select_device()
     files = []
     for pat in args.inputs:
         matched = sorted(glob.glob(pat))

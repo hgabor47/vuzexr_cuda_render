@@ -41,6 +41,7 @@ echo === Building portable single-file EXE (launcher + scripts + uv.exe) ===
     --add-data "vuze_cuda_render.py;payload" ^
     --add-data "vuze_lens_repair.py;payload" ^
     --add-data "vuze_ui.py;payload" ^
+    --add-data "vuze_rife.py;payload" ^
     --add-binary "%UV_EXE%;payload" ^
     --exclude-module torch ^
     --exclude-module numpy ^

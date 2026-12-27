@@ -17,9 +17,10 @@ GPU-accelerated (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) processor, stab
   - **2D 360° mono video (`scfg=360`):** **North Lock** heading & horizon lock (ZUPT dynamic gyro-bias tracking), automatic 4-DOF + **local 2D `(dx, dy)` seam alignment** (narrow `5°` seam, IMU motion-aware `--seam-align-stride`), optical `dehaze`, and **2-pass 3D spherical tangent-plane temporal defect replacement**.
   - **3D 180° SBS JPG (`Scfg=180`):** 4-parameter stereo defect repair, spherical `PosePitch/PoseRoll` horizon leveling (with GPano reset to `0`), real-time horizon + 4-corner vertical stereo alignment (`--stereo-vfix 1`), automatic GPU bilateral denoise + CAS sharpen.
   - **2D 360° mono JPG (`Scfg=360`):** projected defect mask + optical `dehaze_360_lens`, `±180°` seamless circular horizon leveling, automatic denoise + CAS sharpen.
-- **IMU stabilization & image quality:** exact `bmdt` TLV telemetry (`500 Hz` IMU, `30 Hz` ISO & shutter), Mahony PI sensor fusion with auto `kp/ki`, dynamic shutter-aware `sync_ms`, `15 ms` rolling-shutter compensation, clip-level / image auto white balance (`--auto-wb 1`, linear median chromaticity with highlight roll-off & disco/stage-light protection), and `FlatNoise + ISO` adaptive bilateral denoise & coring CAS sharpen.
+- **IMU stabilization & image quality:** exact `bmdt` TLV telemetry (`500 Hz` IMU, `30 Hz` ISO & shutter), Mahony PI sensor fusion with auto `kp/ki`, dynamic shutter-aware `sync_ms`, `15 ms` rolling-shutter compensation, clip-level / image auto white balance (`--auto-wb 1`, linear median chromaticity with highlight roll-off & disco/stage-light protection), `FlatNoise + ISO` adaptive bilateral denoise & coring CAS sharpen, and optional **2× FPS AI frame interpolation** (`--interp 1`, **RIFE v4.25**, on-demand ~24 MB download, MIT license).
 - **VLC & Quest 3-compatible spatial metadata:** Spatial Media v1 (`exiftool`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`) + clean `2:1` `XMP-GPano` (`PoseHeading/Pitch/Roll=0`) for JPG photos (`_180_LR_SBS.jpg` / `_360.jpg`), plus binary Spatial Media v2 (`st3d` + `sv3d/equi`) MP4 box injection for both **3D 180° SBS** (`st3d=2`, `half_equirectangular`, `0x40000000` bounds) and **2D 360° `mono`** (`st3d=0`) videos.
-- **Portable single-file Release EXE (~25 MB):** embeds `uv.exe` and automatically downloads the right **PyTorch CUDA (`cu124`)** or **CPU** runtime on first launch, plus `ffmpeg`, `ffprobe`, and `exiftool` if not already on `PATH`.
+- **Portable single-file Release binaries (Windows & macOS Apple Silicon):** embeds `uv` and automatically downloads the right **PyTorch CUDA (`cu124`)**, **Apple Silicon MPS**, or **CPU** runtime on first launch, plus `ffmpeg`, `ffprobe`, and `exiftool` if not already installed. Windows uses **10-bit HEVC NVENC**; macOS uses hardware **10-bit HEVC VideoToolbox** (`hevc_videotoolbox`).
+- **Automated cross-platform builds:** GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) automatically builds both `vuze_cuda_render.exe` (Windows x64) and `vuze_cuda_render-macos-arm64.zip` (macOS Apple Silicon) and attaches them to a GitHub Release on every `v*` tag push.
 - **CPU fallback:** automatically falls back to CPU / `libx265` when CUDA is unavailable. Runs comfortably on **8 GB NVIDIA GPUs** (actual peak PyTorch allocation ~2.1–2.3 GB).
 
 ---
@@ -39,7 +40,13 @@ GPU-accelerated (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) processor, stab
    - `--setup` — re-run runtime / tool check
    - `--cpu-runtime` — force CPU-only PyTorch runtime
 
-### B) Run from Source
+### B) macOS Apple Silicon (M1–M4)
+
+1. Download **`vuze_cuda_render-macos-arm64.zip`** from [Releases](../../releases) and unzip it.
+2. **First launch (unsigned binary / Gatekeeper):** right-click **`Launch Vuze XR Render.command`** → **Open** (or run `xattr -cr . && ./vuze_cuda_render` in Terminal).
+3. Uses **Apple Silicon MPS GPU** + hardware **10-bit HEVC (`hevc_videotoolbox`)**. First launch automatically installs Python 3.12 + PyTorch (MPS) and missing `ffmpeg`/`exiftool` (or install them faster via `brew install ffmpeg exiftool`).
+
+### C) Run from Source
 
 **Requirements:** Python 3.12 + `.venv` (`torch`, `numpy`, `pyyaml`, built-in `tkinter`), and `ffmpeg`, `ffprobe`, `exiftool` on `PATH`.
 
@@ -59,7 +66,7 @@ python vuze_cuda_render.py --ui=0
 1. **`OPEN DIR`** — select your working folder. All supported files appear in the left list (`Name`, `Type`, `Fix`, `Size`, `Date`, `Status`) with auto-detected types (`3D 180 MP4`, `2D 360 MP4`, `3D 180 JPG`, `2D 360 JPG`) and an `ON` / `ON (N)` / `—` Lens Fix indicator.
 2. **`SAVE DIR`** — select an output folder (defaults to `OPEN DIR` if left unset).
 3. **`OPEN`, `Show Fix`, `Mark Lens Damage`, `Save Fix` / `Add Fix` & `Delete Fix`** — previews the selected file on the right with **mouse-wheel zoom (`1×–10×`)** and drag-to-pan (right/middle mouse drag, or left drag when not marking). When **`Show Fix`** is checked (default), numbered **red crosshairs (`#1`, `#2`, ...)** mark the saved lens damage centers on any photo or video preview. On a **3D 180° SBS JPG**, click **`Mark Lens Damage`**, click the **exact center** of the damage (shown as a yellow **`NEW`** crosshair), and press **`Save Fix`** (or **`Add Fix`** to add another spot to the same camera profile in `lens_masks\`). **Tip:** keep marked spots minimal — each spot adds compute time during rendering. Use **`Delete Fix`** to remove a specific spot (selection dialog when `≥2` spots exist) or delete all spots.
-4. **Select & `CONVERT`** — select one or more rows (**`Shift`**, **`Ctrl`**, **`Ctrl+A`**, or **`Select All`** / **`Clear`**) and click **`CONVERT`**. Files process sequentially with default settings; overall and per-file progress bars plus a live log show status. **`STOP`** cancels cleanly and removes any incomplete MP4 output.
+4. **Optional `Enable 2x FPS` / `2x FPS` & `CONVERT`** — check **`Enable 2x FPS`** in the top bar to opt into **RIFE v4.25** AI frame interpolation (`30 → 60 fps`, `_60fps` output filename suffix). On first enable, a confirmation dialog explains the one-time ~24 MB download to `models\`; afterwards the label switches to **`2x FPS`**. Select one or more rows (**`Shift`**, **`Ctrl`**, **`Ctrl+A`**, or **`Select All`** / **`Clear`**) and click **`CONVERT`**. Files process sequentially with default settings; overall and per-file progress bars plus a live log show status. **`STOP`** cancels cleanly and removes any incomplete MP4 output.
 
 ---
 
@@ -159,6 +166,8 @@ python vuze_cuda_render.py *.JPG -q 2
 | `--northlock` | `1` | 360° mode: heading / World Lock (`1` = on [ZUPT + fixed north/horizon], `0` = off / follow pan) |
 | `--stereo-vfix` | `1` | 3D 180° SBS mode: real-time horizon + 4-corner vertical stereo alignment (`1` = on, `0` = off) |
 | `--auto-wb` | `1` | Automatic white balance (WB) color correction (`1` = on [clip-level for MP4], `0` = off) |
+| `--interp` | `0` | 2× FPS AI frame interpolation (**RIFE v4.25**, MIT; `1` = on [on-demand ~24 MB download, adds `_60fps` suffix], `0` = off). Uses joint binocular scene-cut detection for 3D 180° SBS and circular `±180°` wrapping for 2D 360° |
+| `--interp-scale` | `0.5` | RIFE optical flow scale (`0.5` = best quality [default], `0.25` = faster) |
 | `--tag-only` | off | Inject VLC & Quest 3-compatible spatial metadata only (`mono` / `left-right`, no re-encode) |
 
 ---
@@ -169,8 +178,8 @@ Every rendered file automatically receives the exact filename suffix and spatial
 
 | File Type | Default Filename | Spatial Media v2 MP4 Boxes | EXIF / XMP Tags (`exiftool`) |
 | --- | --- | --- | --- |
-| **3D 180° SBS MP4** | `<name>_180_SBS_hevc.mp4` | `st3d` (`mode=2`, left-right) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0x40000000`, `right=0x40000000`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=left-right`, `ProjectionType=half_equirectangular` |
-| **2D 360° mono MP4** | `<name>_360_hevc.mp4` | `st3d` (`mode=0`, mono) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0`, `right=0`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=mono`, `ProjectionType=equirectangular` |
+| **3D 180° SBS MP4** | `<name>_180_SBS_hevc.mp4` *(with `--interp 1`: `_180_SBS_60fps_hevc.mp4`)* | `st3d` (`mode=2`, left-right) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0x40000000`, `right=0x40000000`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=left-right`, `ProjectionType=half_equirectangular` |
+| **2D 360° mono MP4** | `<name>_360_hevc.mp4` *(with `--interp 1`: `_360_60fps_hevc.mp4`)* | `st3d` (`mode=0`, mono) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0`, `right=0`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=mono`, `ProjectionType=equirectangular` |
 | **3D 180° SBS JPG** | `<name>_180_LR_SBS.jpg` | *(N/A — JPEG)* | Original EXIF copied (`-TagsFromFile ... -all:all`) + `XMP-GSpherical:Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` + `XMP-GPano:ProjectionType=equirectangular`, `UsePanoramaViewer=True`, `FullPanoWidthPixels=W`, `FullPanoHeightPixels=H`, `CroppedAreaImageWidthPixels=W`, `CroppedAreaImageHeightPixels=H`, `CroppedAreaLeftPixels=0`, `CroppedAreaTopPixels=0`, `PoseHeadingDegrees=0`, `PosePitchDegrees=0`, `PoseRollDegrees=0` *(when leveled)* |
 | **2D 360° mono JPG** | `<name>_360.jpg` | *(N/A — JPEG)* | Original EXIF copied (`-TagsFromFile ... -all:all`) + `XMP-GSpherical:Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=mono` + `XMP-GPano:ProjectionType=equirectangular`, `UsePanoramaViewer=True`, `FullPanoWidthPixels=W`, `FullPanoHeightPixels=H`, `CroppedAreaImageWidthPixels=W`, `CroppedAreaImageHeightPixels=H`, `CroppedAreaLeftPixels=0`, `CroppedAreaTopPixels=0`, `PoseHeadingDegrees=0`, `PosePitchDegrees=0`, `PoseRollDegrees=0` *(when leveled)* |
 
@@ -180,6 +189,18 @@ Every rendered file automatically receives the exact filename suffix and spatial
 - **2D 360° mono MP4:** `st3d=0` + full-sphere `sv3d/equi` (`0,0,0,0`) + `ProjectionType=equirectangular` opens directly in 360° mono mode on both Meta Quest 3 and VLC.
 - **3D 180° SBS JPG:** The Quest 3 gallery expects clean `2:1` `XMP-GPano` bounds (`CroppedAreaLeftPixels=0`, `PoseHeading/Pitch/Roll=0`) together with `XMP-GSpherical:StereoMode=left-right` to open immediately as immersive VR180. The `_180_LR_SBS.jpg` suffix ensures third-party VR players that detect stereo by filename (`_LR_` or `_SBS_`) also recognize it automatically.
 - **2D 360° mono JPG:** `XMP-GSpherical:StereoMode=mono` + leveled `2:1` `XMP-GPano` opens directly as a full 360° panorama.
+
+### Preserved MP4 Sensor Telemetry & Camera Metadata
+
+Converted MP4 files automatically preserve Vuze XR-compatible telemetry (without the raw `cali` atom or 500 Hz gyro) so future post-processing can read exact exposure and shake curves:
+
+- **`moov/udta/bmdt` (Vuze XR little-endian TLV format, header `<HBB` = `length, rtype, ch`, total size `2 + length`):**
+  - `rtype=0` (**30 Hz**, downsampled, `<Q6f`): `ts_us`, acceleration `(ax, ay, az)` rotated into the stabilized camera frame (preserving `~1 g` magnitude and linear G-shake), with zeroed gyro `(0, 0, 0)`.
+  - `rtype=2` (**30 Hz**, both lenses, `<Q2f3IH`): `ts_us`, `shutter_s`, frame period `fper_s`, camera AWB multipliers `(wr, wg, wb)`, and `iso`.
+  - `rtype=3` (**1 Hz**, `<Qf`): `ts_us`, camera temperature (`temp_C`).
+- **`moov/udta/vdoc` (UTF-8 JSON schema):** self-documenting offline guide describing the exact `bmdt` TLV struct layouts, `imu_map`, `source_fps`, companion atoms, and repository URL (`~400 bytes`, ignored by players).
+- **`moov/udta/slno` & `scfg`:** camera serial number and capture mode (`180` / `360`).
+- **Standard MP4 / XMP tags:** original `creation_time` (`-map_metadata 1`), `Make=Humaneyes`, `Model=Vuze XR`, `XMP-exifEX:SerialNumber` / `XMP-aux:SerialNumber`, `CreatorTool=vuze_cuda_render`, and a human-readable processing summary + `udta:bmdt` / `udta:vdoc` schema pointer in `Comment` / `Description` (`ISO`, `Shutter`, `Temp`, `G-shake`, `stab`, `auto-wb`, `denoise`, `sharpen`, `stereo-vfix`, `lens-repair`, `RIFE-v4.25`).
 
 ---
 
@@ -276,6 +297,7 @@ Produces a single portable **`dist\vuze_cuda_render.exe`** (~24 MB) containing t
 | `vuze_cuda_render.py` | Main entry point (GUI + CLI): 3D 180° SBS & 2D 360° mono MP4/JPG engine |
 | `vuze_ui.py` | Tkinter GUI (multi-select list, `1×–10×` zoomable preview, `Mark Lens Damage`) |
 | `vuze_lens_repair.py` | Lens-damage calibration (`calibrate`), stereo JPG repair (`repair-jpg`), and 4p / 3D temporal engines |
+| `vuze_rife.py` | Optional on-demand RIFE v4.25 (`IFNet_HDv3`) 2× FPS AI frame interpolator (MIT license, based on [`hzwer/Practical-RIFE`](https://github.com/hzwer/Practical-RIFE)) |
 | `vuze_launcher.py` | Lightweight stdlib launcher for the portable EXE (first-run `uv` runtime + FFmpeg/ExifTool bootstrap) |
 | `build_exe.bat` | PyInstaller (`--onefile`) build script |
 | `lens_masks/` | Per-camera sensor masks and defect profile JSONs |

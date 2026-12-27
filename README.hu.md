@@ -17,9 +17,10 @@ GPU-gyorsított (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) feldolgozó, st
   - **2D 360° mono videó (`scfg=360`):** **North Lock** irány- és horizontzárás (ZUPT dinamikus giroszkóp-bias követéssel), automata 4-DOF + **lokális 2D `(dx, dy)` varrat-igazítás** (`5°` keskeny varrat, IMU mozgásérzékelő `--seam-align-stride`), optikai `dehaze` és **2-menetes 3D gömbi érintősíkos temporális foltpótlás**.
   - **3D 180° SBS JPG (`Scfg=180`):** 4-paraméteres sztereó foltjavítás, gömbi `PosePitch/PoseRoll` horizont-vízszintezés (+ GPano nullázás), valós idejű horizont + 4 sarok függőleges sztereó igazítás (`--stereo-vfix 1`), automata GPU bilaterális zajszűrés + CAS élesítés.
   - **2D 360° mono JPG (`Scfg=360`):** lencsefolt-maszk + optikai `dehaze_360_lens`, `±180°` varratmentes 360° horizont-vízszintezés, automata zajszűrés + CAS élesítés.
-- **IMU stabilizáció és képjavítás:** `bmdt` TLV telemetria (`500 Hz` IMU, `30 Hz` ISO és záridő), Mahony PI szenzorfúzió automata `kp/ki` értékkel, dinamikus záridő-alapú `sync_ms`, `15 ms` rolling shutter kompenzáció, automata klip-/képszintű fehéregyensúly korrekció (`--auto-wb 1`, lineáris medián kromatikusság csúcsfény-védelemmel és diszkó/színpadi fény védelemmel), valamint `FlatNoise + ISO` alapú automata zajszűrés és zajküszöbös (coring) CAS élesítés.
+- **IMU stabilizáció és képjavítás:** `bmdt` TLV telemetria (`500 Hz` IMU, `30 Hz` ISO és záridő), Mahony PI szenzorfúzió automata `kp/ki` értékkel, dinamikus záridő-alapú `sync_ms`, `15 ms` rolling shutter kompenzáció, automata klip-/képszintű fehéregyensúly korrekció (`--auto-wb 1`, lineáris medián kromatikusság csúcsfény-védelemmel és diszkó/színpadi fény védelemmel), `FlatNoise + ISO` alapú automata zajszűrés és zajküszöbös (coring) CAS élesítés, valamint opcionális **2× FPS AI képkocka-interpoláció** (`--interp 1`, **RIFE v4.25**, igény szerinti ~24 MB letöltés, MIT licenc).
 - **VLC- és Quest 3-kompatibilis spatial metaadat:** Spatial Media v1 (`exiftool`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`) + szabvány `2:1` `XMP-GPano` (`PoseHeading/Pitch/Roll=0`) JPG fotókhoz (`_180_LR_SBS.jpg` / `_360.jpg`), valamint bináris Spatial Media v2 (`st3d` + `sv3d/equi`) MP4 box injektálás mind **3D 180° SBS** (`st3d=2`, `half_equirectangular`, `0x40000000` bounds), mind **2D 360° `mono`** (`st3d=0`) videóknál.
-- **Egyfájlos hordozható Release EXE (~25 MB):** beágyazott `uv.exe`-vel első indításkor automatikusan letölti a gépnek megfelelő **PyTorch CUDA (`cu124`)** vagy **CPU** futtatókörnyezetet, és szükség esetén az `ffmpeg`, `ffprobe` és `exiftool` binárisokat is.
+- **Hordozható Release binárisok (Windows és macOS Apple Silicon):** beágyazott `uv`-vel első indításkor automatikusan letölti a gépnek megfelelő **PyTorch CUDA (`cu124`)**, **Apple Silicon MPS** vagy **CPU** futtatókörnyezetet, valamint szükség esetén az `ffmpeg`, `ffprobe` és `exiftool` binárisokat. Windowson **10-bit HEVC NVENC**, macOS-en hardveres **10-bit HEVC VideoToolbox** (`hevc_videotoolbox`) enkódert használ.
+- **Automatikus Win + Mac build:** minden új `v*` tag push-ra a GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) automatikusan lefordítja és a Release alá csatolja mind a `vuze_cuda_render.exe` (Windows x64), mind a `vuze_cuda_render-macos-arm64.zip` (macOS Apple Silicon) csomagot.
 - **CPU fallback:** NVIDIA CUDA nélkül automatikusan CPU / `libx265` módban fut (8 GB-os NVIDIA GPU-n is biztonságosan működik, valós GPU memóriaigény ~2,1–2,3 GB).
 
 ---
@@ -39,7 +40,13 @@ GPU-gyorsított (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) feldolgozó, st
    - `--setup` — futtatókörnyezet újraellenőrzése / javítása
    - `--cpu-runtime` — CPU-s PyTorch kényszerítése (CUDA nélkül)
 
-### B) Futtatás forráskódból
+### B) macOS Apple Silicon (M1–M4)
+
+1. Töltsd le a **`vuze_cuda_render-macos-arm64.zip`** fájlt a [Releases](../../releases) oldalról és csomagold ki.
+2. **Első indítás (aláíratlan bináris / Gatekeeper):** jobb klikk a **`Launch Vuze XR Render.command`** fájlra → **Megnyitás** (vagy Terminálban: `xattr -cr . && ./vuze_cuda_render`).
+3. **Apple Silicon MPS GPU**-t és hardveres **10-bit HEVC (`hevc_videotoolbox`)** enkódert használ. Első indításkor automatikusan letölti a Python 3.12 + PyTorch (MPS) környezetet és a hiányzó `ffmpeg`/`exiftool` eszközöket (gyorsabb opció: `brew install ffmpeg exiftool`).
+
+### C) Futtatás forráskódból
 
 **Követelmények:** Python 3.12 + `.venv` (`torch`, `numpy`, `pyyaml`, beépített `tkinter`), valamint `ffmpeg`, `ffprobe` és `exiftool` a `PATH`-ban.
 
@@ -59,7 +66,7 @@ python vuze_cuda_render.py --ui=0
 1. **`OPEN DIR`** — válaszd ki a forráskönyvtárat. A bal oldali listában megjelenik minden támogatott fájl (`Name`, `Type`, `Fix`, `Size`, `Date`, `Status`) automatikusan felismert típussal (`3D 180 MP4`, `2D 360 MP4`, `3D 180 JPG`, `2D 360 JPG`) és `ON` / `ON (N)` / `—` lencsefix jelzéssel.
 2. **`SAVE DIR`** — válaszd ki a mentési könyvtárat (ha nincs megadva, az `OPEN DIR`-be ment).
 3. **`OPEN`, `Show Fix`, `Mark Lens Damage`, `Save Fix` / `Add Fix` és `Delete Fix`** — a kijelölt fájl előnézete a jobb oldalon nyílik meg, és **egérgörgővel `1×–10×` nagyítható** (jobb/középső egérgomb húzással mozgatható). A **`Show Fix`** jelölőnégyzettel (alapból bepipálva) számozott **piros kereszt (`#1`, `#2`, ...)** mutatja a mentett lencsehibák helyét minden megnyitott fotón és videón. Egy **3D 180° SBS JPG** fotón a `Mark Lens Damage` gombbal kattints a sérülés **pontos közepére** (sárga **`NEW`** kereszt jelzi), majd a **`Save Fix`** (további foltoknál **`Add Fix`**) gombbal add hozzá a profilhoz a `lens_masks\` mappába. **Tipp:** csak a legszükségesebb hibákat jelöld be, mert minden egyes folt számításigényes és növeli a renderidőt. A **`Delete Fix`** gombbal több folt esetén külön ablakból választhatod ki a törlendő foltot (vagy törölheted az összeset).
-4. **Kijelölés és `CONVERT`** — jelölj ki egy vagy több sort (**`Shift`**, **`Ctrl`**, **`Ctrl+A`**, vagy **`Select All`** / **`Clear`**), majd kattints a **`CONVERT`** gombra. A fájlok sorban, alapértelmezett beállításokkal készülnek el; alul követhető az összesített és az aktuális fájl állapota + élő napló. A **`STOP`** gomb biztonságosan megszakítja a futást (félkész MP4 törlése).
+4. **Opcionális `Enable 2x FPS` / `2x FPS` és `CONVERT`** — a felső sáv **`Enable 2x FPS`** jelölőnégyzetével kapcsolható be a **RIFE v4.25** AI képkocka-duplázás (`30 → 60 fps`, `_60fps` kimeneti fájlnév-utótag). Első bepipáláskor egy megerősítő ablak ismerteti az egyszeri ~24 MB-os modell-letöltést a `models\` mappába; utána a felirat **`2x FPS`**-re vált. Jelölj ki egy vagy több sort (**`Shift`**, **`Ctrl`**, **`Ctrl+A`**, vagy **`Select All`** / **`Clear`**), majd kattints a **`CONVERT`** gombra. A fájlok sorban, alapértelmezett beállításokkal készülnek el; alul követhető az összesített és az aktuális fájl állapota + élő napló. A **`STOP`** gomb biztonságosan megszakítja a futást (félkész MP4 törlése).
 
 ---
 
@@ -159,6 +166,8 @@ python vuze_cuda_render.py *.JPG -q 2
 | `--northlock` | `1` | 360° mód: iránytartás / World Lock (`1` = be [ZUPT + fix észak/horizont], `0` = ki / követő svenk) |
 | `--stereo-vfix` | `1` | 3D 180° SBS mód: valós idejű horizont + 4 sarok függőleges sztereó igazítás (`1` = be, `0` = ki) |
 | `--auto-wb` | `1` | Automata fehéregyensúly (WB) színkorrekció (`1` = be [videónál klipenként fix], `0` = ki) |
+| `--interp` | `0` | 2× FPS AI képkocka-interpoláció (**RIFE v4.25**, MIT; `1` = be [igény szerinti ~24 MB letöltés, `_60fps` utótag], `0` = ki). 3D 180° SBS-nél közös binokuláris vágáspont-detektálás, 2D 360°-nál ciklikus `±180°` varrat-kezelés |
+| `--interp-scale` | `0.5` | RIFE optikai áramlás skála (`0.5` = legjobb minőség [alap], `0.25` = gyorsabb) |
 | `--tag-only` | ki | Csak VLC- és Quest 3-kompatibilis spatial metaadat beleírása (`mono` / `left-right`, renderelés nélkül) |
 
 ---
@@ -169,8 +178,8 @@ Minden legenerált fájl automatikusan megkapja azt a fájlnév-utótagot és sp
 
 | Fájltípus | Alap fájlnév | Spatial Media v2 MP4 boxok | EXIF / XMP tagek (`exiftool`) |
 | --- | --- | --- | --- |
-| **3D 180° SBS MP4** | `<név>_180_SBS_hevc.mp4` | `st3d` (`mode=2`, left-right) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0x40000000`, `right=0x40000000`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=left-right`, `ProjectionType=half_equirectangular` |
-| **2D 360° mono MP4** | `<név>_360_hevc.mp4` | `st3d` (`mode=0`, mono) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0`, `right=0`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=mono`, `ProjectionType=equirectangular` |
+| **3D 180° SBS MP4** | `<név>_180_SBS_hevc.mp4` *(`--interp 1`: `_180_SBS_60fps_hevc.mp4`)* | `st3d` (`mode=2`, left-right) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0x40000000`, `right=0x40000000`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=left-right`, `ProjectionType=half_equirectangular` |
+| **2D 360° mono MP4** | `<név>_360_hevc.mp4` *(`--interp 1`: `_360_60fps_hevc.mp4`)* | `st3d` (`mode=0`, mono) + `sv3d` → `svhd`, `proj` → `prhd` (`0,0,0`), `equi` (`top=0`, `bottom=0`, `left=0`, `right=0`) | `XMP-GSpherical:Spherical=true`, `Stitched=true`, `StereoMode=mono`, `ProjectionType=equirectangular` |
 | **3D 180° SBS JPG** | `<név>_180_LR_SBS.jpg` | *(nem értelmezett — JPEG)* | Eredeti EXIF átmásolva (`-TagsFromFile ... -all:all`) + `XMP-GSpherical:Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` + `XMP-GPano:ProjectionType=equirectangular`, `UsePanoramaViewer=True`, `FullPanoWidthPixels=W`, `FullPanoHeightPixels=H`, `CroppedAreaImageWidthPixels=W`, `CroppedAreaImageHeightPixels=H`, `CroppedAreaLeftPixels=0`, `CroppedAreaTopPixels=0`, `PoseHeadingDegrees=0`, `PosePitchDegrees=0`, `PoseRollDegrees=0` *(vízszintezéskor)* |
 | **2D 360° mono JPG** | `<név>_360.jpg` | *(nem értelmezett — JPEG)* | Eredeti EXIF átmásolva (`-TagsFromFile ... -all:all`) + `XMP-GSpherical:Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=mono` + `XMP-GPano:ProjectionType=equirectangular`, `UsePanoramaViewer=True`, `FullPanoWidthPixels=W`, `FullPanoHeightPixels=H`, `CroppedAreaImageWidthPixels=W`, `CroppedAreaImageHeightPixels=H`, `CroppedAreaLeftPixels=0`, `CroppedAreaTopPixels=0`, `PoseHeadingDegrees=0`, `PosePitchDegrees=0`, `PoseRollDegrees=0` *(vízszintezéskor)* |
 
@@ -180,6 +189,18 @@ Minden legenerált fájl automatikusan megkapja azt a fájlnév-utótagot és sp
 - **2D 360° mono MP4:** az `st3d=0` + teljes gömbös `sv3d/equi` (`0,0,0,0`) + `ProjectionType=equirectangular` kombinációval nyílik meg közvetlenül 360° mono módban Quest 3-on és VLC-ben.
 - **3D 180° SBS JPG:** a Quest 3 galériája tiszta `2:1` `XMP-GPano` határokat (`CroppedAreaLeftPixels=0`, `PoseHeading/Pitch/Roll=0`) és `XMP-GSpherical:StereoMode=left-right` taget vár, hogy azonnal immerzív VR180-ként jelenítse meg a képet. A `_180_LR_SBS.jpg` fájlnévvégződés pedig biztosítja, hogy a fájlnév alapján felismerő külső VR lejátszók (`_LR_` vagy `_SBS_`) is automatikusan sztereónak érzékeljék.
 - **2D 360° mono JPG:** az `XMP-GSpherical:StereoMode=mono` és a vízszintezett `2:1` `XMP-GPano` metaadatokkal azonnal teljes 360°-os panorámaként nyílik meg.
+
+### Megőrzött MP4 szenzor-telemetria és kamera metaadatok
+
+A konvertált MP4 fájlok automatikusan megőrzik a Vuze XR-kompatibilis telemetriát (a nyers `cali` atom és az 500 Hz-es giroszkóp nélkül), így későbbi utófeldolgozáshoz is elérhető a pontos expozíciós és rázkódási görbe:
+
+- **`moov/udta/bmdt` (Vuze XR little-endian TLV formátum, fejléc `<HBB` = `length, rtype, ch`, teljes méret `2 + length`):**
+  - `rtype=0` (**30 Hz**-re ritkítva, `<Q6f`): `ts_us`, a stabilizált kép koordinátarendszerébe elforgatott gyorsulás `(ax, ay, az)` (`~1 g` magnitúdóval és valós lineáris G-rázkódással), nullázott giroszkóppal `(0, 0, 0)`.
+  - `rtype=2` (**30 Hz**, mindkét lencse, `<Q2f3IH`): `ts_us`, `shutter_s`, képkocka-periódus `fper_s`, kamera AWB szorzók `(wr, wg, wb)` és `iso`.
+  - `rtype=3` (**1 Hz**, `<Qf`): `ts_us`, kamerahőmérséklet (`temp_C`).
+- **`moov/udta/vdoc` (UTF-8 JSON séma):** önmagát dokumentáló, offline is olvasható leírás a `bmdt` TLV pontos `struct` szerkezetével, `imu_map`-pel, `source_fps`-szel, a kísérő atomokkal és a repo URL-lel (`~400 bájt`, a lejátszók átugorják).
+- **`moov/udta/slno` és `scfg`:** kamera szériaszám és felvételi mód (`180` / `360`).
+- **Szabványos MP4 / XMP tagek:** eredeti `creation_time` (`-map_metadata 1`), `Make=Humaneyes`, `Model=Vuze XR`, `XMP-exifEX:SerialNumber` / `XMP-aux:SerialNumber`, `CreatorTool=vuze_cuda_render`, valamint ember által olvasható összefoglaló + `udta:bmdt` / `udta:vdoc` mutató a `Comment` / `Description` mezőben (`ISO`, `Shutter`, `Temp`, `G-shake`, `stab`, `auto-wb`, `denoise`, `sharpen`, `stereo-vfix`, `lens-repair`, `RIFE-v4.25`).
 
 ---
 
@@ -276,6 +297,7 @@ Az elkészülő **`dist\vuze_cuda_render.exe`** (~24 MB) egyetlen önálló fáj
 | `vuze_cuda_render.py` | Főprogram (GUI + CLI): 3D 180° SBS és 2D 360° mono MP4/JPG feldolgozó motor |
 | `vuze_ui.py` | Tkinter grafikus felület (több soros kijelölés, `1×–10×` nagyítható előnézet, `Mark Lens Damage`) |
 | `vuze_lens_repair.py` | Lencsesérülés-kalibráló (`calibrate`), sztereó JPG javító (`repair-jpg`) és 4p / 3D gömbi temporális motor |
+| `vuze_rife.py` | Opcionális, igény szerint letöltődő RIFE v4.25 (`IFNet_HDv3`) 2× FPS AI képkocka-interpoláló (MIT licenc, [`hzwer/Practical-RIFE`](https://github.com/hzwer/Practical-RIFE) alapján) |
 | `vuze_launcher.py` | Könnyű stdlib launcher a hordozható EXE-hez (első indításos `uv` runtime + FFmpeg/ExifTool telepítő) |
 | `build_exe.bat` | PyInstaller (`--onefile`) fordító szkript |
 | `lens_masks/` | Kamera-szériaszám alapú maszkok és profil JSON fájlok |

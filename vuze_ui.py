@@ -22,6 +22,7 @@ from vuze_lens_repair import (
     delete_defect_by_id,
     compute_saved_fix_preview_points,
 )
+from vuze_rife import is_rife_model_installed, ensure_rife_model
 
 SUPPORTED_EXTS = (".mp4", ".mov", ".jpg", ".jpeg")
 RE_RENDER_FRAME = re.compile(r"Renderelve:\s*(\d+)\s*/\s*(\d+)")
@@ -198,6 +199,8 @@ class VuzeApp:
         self.picked_seed = None  # (seed_x, seed_y) in original image coords
         self.saved_fix_points = []  # [(px, py, label), ...] in original image coords
         self.show_fix_var = tk.BooleanVar(value=True)
+        self.interp_var = tk.BooleanVar(value=False)
+        self.rife_downloading = False
         self.marker_ids = []
 
         self._build_style()
@@ -211,7 +214,7 @@ class VuzeApp:
     def _build_style(self):
         style = ttk.Style(self.root)
         try:
-            style.theme_use("vista")
+            style.theme_use("aqua" if sys.platform == "darwin" else "vista")
         except tk.TclError:
             pass
         style.configure("Accent.TButton", font=("Segoe UI", 9, "bold"))
@@ -223,17 +226,25 @@ class VuzeApp:
         top.pack(fill=tk.X)
 
         ttk.Button(top, text="OPEN DIR", width=11, command=self._choose_open_dir).pack(side=tk.LEFT)
-        self.lbl_open_dir = ttk.Label(top, text="(not selected)", foreground="#444444", width=36, anchor=tk.W)
+        self.lbl_open_dir = ttk.Label(top, text="(not selected)", foreground="#444444", width=28, anchor=tk.W)
         self.lbl_open_dir.pack(side=tk.LEFT, padx=(6, 12))
 
         ttk.Button(top, text="SAVE DIR", width=11, command=self._choose_save_dir).pack(side=tk.LEFT)
-        self.lbl_save_dir = ttk.Label(top, text="(save to OPEN DIR)", foreground="#444444", width=30, anchor=tk.W)
+        self.lbl_save_dir = ttk.Label(top, text="(save to OPEN DIR)", foreground="#444444", width=22, anchor=tk.W)
         self.lbl_save_dir.pack(side=tk.LEFT, padx=(6, 12))
 
         self.btn_stop = ttk.Button(top, text="STOP", width=9, command=self._stop_convert, state=tk.DISABLED)
         self.btn_stop.pack(side=tk.RIGHT, padx=(6, 0))
         self.btn_convert = ttk.Button(top, text="CONVERT", width=12, style="Accent.TButton", command=self._start_convert)
         self.btn_convert.pack(side=tk.RIGHT)
+        interp_label = "2x FPS" if is_rife_model_installed() else "Enable 2x FPS"
+        self.chk_interp = ttk.Checkbutton(
+            top,
+            text=interp_label,
+            variable=self.interp_var,
+            command=self._on_toggle_interp,
+        )
+        self.chk_interp.pack(side=tk.RIGHT, padx=(0, 12))
 
         # Center split pane
         paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -969,11 +980,53 @@ class VuzeApp:
         dlg.geometry(f"+{max(0, rx)}+{max(0, ry)}")
         self.root.wait_window(dlg)
 
+    def _on_toggle_interp(self):
+        if self.worker_busy or self.rife_downloading:
+            self.interp_var.set(not self.interp_var.get())
+            return
+        if not self.interp_var.get():
+            return
+        if is_rife_model_installed():
+            self.chk_interp.configure(text="2x FPS")
+            return
+        ok = messagebox.askyesno(
+            "Enable 2x FPS (RIFE v4.25 AI)",
+            "Enabling 2x FPS will double video frame rate (e.g. 30 → 60 fps)\n"
+            "using RIFE v4.25 AI frame interpolation (MIT license).\n\n"
+            "Videos converted with this option include '_60fps' in the filename.\n\n"
+            "A one-time download of the model weights (~24 MB) into the local\n"
+            "'models\\' folder is required.\n\n"
+            "Download the RIFE v4.25 model and enable 2x FPS now?",
+        )
+        if not ok:
+            self.interp_var.set(False)
+            return
+
+        self.rife_downloading = True
+        self._set_busy(True)
+        self.btn_stop.configure(state=tk.DISABLED)
+        self.prog_current.configure(mode="determinate", value=0)
+        self.lbl_overall.configure(text="Downloading RIFE v4.25")
+        self.lbl_current.configure(text="Connecting...")
+        self._append_log("Downloading RIFE v4.25 AI model (~24 MB)...")
+        threading.Thread(target=self._download_rife_worker, daemon=True).start()
+
+    def _download_rife_worker(self):
+        try:
+            def _prog(done, total):
+                self.ui_queue.put(("rife_dl_progress", (done, total)))
+
+            path = ensure_rife_model(progress_cb=_prog)
+            self.ui_queue.put(("rife_dl_done", (True, path)))
+        except Exception as exc:
+            self.ui_queue.put(("rife_dl_done", (False, str(exc))))
+
     def _set_busy(self, busy):
         self.worker_busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
         self.btn_convert.configure(state=state)
         self.btn_open_item.configure(state=state)
+        self.chk_interp.configure(state=state)
         self.btn_stop.configure(state=tk.NORMAL if busy else tk.DISABLED)
         if busy:
             self.btn_spot_mode.configure(state=tk.DISABLED)
@@ -1006,15 +1059,17 @@ class VuzeApp:
             return
         os.makedirs(out_dir, exist_ok=True)
 
+        use_interp = bool(self.interp_var.get())
         self.cancel_event.clear()
         self._set_busy(True)
         self.prog_overall.configure(value=0)
         self.prog_current.configure(mode="determinate", value=0)
-        self._append_log(f"--- Starting conversion ({len(selected)} files -> {out_dir}) ---")
+        fps_note = ", 2x FPS (RIFE v4.25)" if use_interp else ""
+        self._append_log(f"--- Starting conversion ({len(selected)} files -> {out_dir}{fps_note}) ---")
 
-        threading.Thread(target=self._convert_worker, args=(selected, out_dir), daemon=True).start()
+        threading.Thread(target=self._convert_worker, args=(selected, out_dir, use_interp), daemon=True).start()
 
-    def _convert_worker(self, selected, out_dir):
+    def _convert_worker(self, selected, out_dir, use_interp=False):
         from vuze_cuda_render import render_vuze, render_vuze_jpg, extract_vuze_atoms
 
         total = len(selected)
@@ -1059,9 +1114,10 @@ class VuzeApp:
                         scfg = extract_vuze_atoms(inp).get("scfg", b"180").decode("ascii", errors="ignore").strip()
                     except Exception:
                         scfg = "180"
-                    suffix = "_360_hevc.mp4" if scfg == "360" else "_180_SBS_hevc.mp4"
+                    fps_tag = "_60fps" if use_interp else ""
+                    suffix = f"_360{fps_tag}_hevc.mp4" if scfg == "360" else f"_180_SBS{fps_tag}_hevc.mp4"
                     out_path = os.path.join(out_dir, stem + suffix)
-                    render_vuze(inp, out_path, cancel_event=self.cancel_event)
+                    render_vuze(inp, out_path, interp=use_interp, cancel_event=self.cancel_event)
 
                 done_ok += 1
                 self.ui_queue.put(("row_status", (iid, "Done")))
@@ -1160,6 +1216,34 @@ class VuzeApp:
                     self.lbl_overall.configure(text="Lens Damage Fix error")
                     self._append_log(f"Calibration error: {payload}")
                     messagebox.showerror("Calibration Error", str(payload))
+                elif kind == "rife_dl_progress":
+                    done, total = payload
+                    if total > 0:
+                        pct = min(100.0, (done / total) * 100.0)
+                        txt = f"{done / 1048576.0:.1f} / {total / 1048576.0:.1f} MB ({pct:.0f}%)"
+                    else:
+                        pct = 0.0
+                        txt = f"{done / 1048576.0:.1f} MB"
+                    self.prog_current.configure(mode="determinate", value=pct)
+                    self.lbl_current.configure(text=txt)
+                elif kind == "rife_dl_done":
+                    ok, info = payload
+                    self.rife_downloading = False
+                    self._set_busy(False)
+                    self.prog_current.configure(mode="determinate", value=0)
+                    if ok:
+                        self.chk_interp.configure(text="2x FPS")
+                        self.interp_var.set(True)
+                        self.lbl_overall.configure(text="Overall: Ready")
+                        self.lbl_current.configure(text="Current: —")
+                        self._append_log(f"RIFE v4.25 model ready: {info}")
+                    else:
+                        self.interp_var.set(False)
+                        self.chk_interp.configure(text="Enable 2x FPS")
+                        self.lbl_overall.configure(text="Overall: Ready")
+                        self.lbl_current.configure(text="Current: —")
+                        self._append_log(f"RIFE v4.25 download failed: {info}")
+                        messagebox.showerror("Download Failed", f"Could not download RIFE v4.25 model:\n\n{info}")
                 elif kind == "convert_done":
                     done_ok, total, cancelled = payload
                     self._set_busy(False)

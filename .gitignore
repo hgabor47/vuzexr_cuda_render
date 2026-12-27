@@ -11,6 +11,7 @@ dist/
 app/
 bin/
 runtime/
+models/
 
 # Media, camera & temporary files
 save/

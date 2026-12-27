@@ -1,0 +1,154 @@
+name: Build & Release (Windows + macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64 EXE)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build portable Windows EXE
+        run: cmd /c build_exe.bat
+
+      - name: Verify EXE output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\vuze_cuda_render.exe")) {
+            throw "dist\vuze_cuda_render.exe was not created!"
+          }
+          Get-Item "dist\vuze_cuda_render.exe" | Select-Object Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vuze-windows-x64
+          path: dist/vuze_cuda_render.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (Apple Silicon arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build portable macOS binary
+        run: |
+          UV_BIN="$(which uv)"
+          echo "Found uv: ${UV_BIN}"
+          python -m PyInstaller \
+            --onefile \
+            --noconfirm \
+            --clean \
+            --name vuze_cuda_render \
+            --add-data "vuze_cuda_render.py:payload" \
+            --add-data "vuze_lens_repair.py:payload" \
+            --add-data "vuze_ui.py:payload" \
+            --add-data "vuze_rife.py:payload" \
+            --add-binary "${UV_BIN}:payload" \
+            --exclude-module torch \
+            --exclude-module numpy \
+            --exclude-module yaml \
+            --exclude-module tkinter \
+            --exclude-module unittest \
+            --exclude-module pydoc \
+            vuze_launcher.py
+
+      - name: Package macOS release zip
+        run: |
+          mkdir -p dist/pkg
+          cp dist/vuze_cuda_render dist/pkg/vuze_cuda_render
+          chmod +x dist/pkg/vuze_cuda_render
+
+          cat << 'EOF' > "dist/pkg/Launch Vuze XR Render.command"
+          #!/bin/bash
+          cd "$(dirname "$0")" || exit 1
+          exec ./vuze_cuda_render "$@"
+          EOF
+          chmod +x "dist/pkg/Launch Vuze XR Render.command"
+
+          cat << 'EOF' > dist/pkg/README_MACOS.txt
+          Vuze XR CUDA Render — macOS Apple Silicon (M1–M4)
+          =================================================
+
+          First-time launch (unsigned binary / Gatekeeper):
+            Option 1: Right-click "Launch Vuze XR Render.command" -> Open -> Open.
+            Option 2: In Terminal inside this folder, run:
+                xattr -cr .
+                ./vuze_cuda_render
+
+          Notes:
+            - Uses Apple Silicon MPS GPU + hardware hevc_videotoolbox encoding (10-bit HEVC).
+            - On first run, Python 3.12 + PyTorch (MPS) and missing ffmpeg/exiftool are
+              downloaded automatically into the app folder (or ~/Library/Application Support/VuzeRender).
+            - Optional: install tools faster via Homebrew:
+                brew install ffmpeg exiftool
+            - CLI flags work identically:
+                ./vuze_cuda_render input.MP4 --interp 1
+          EOF
+
+          cd dist/pkg
+          zip -r ../vuze_cuda_render-macos-arm64.zip .
+          ls -lh ../vuze_cuda_render-macos-arm64.zip
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vuze-macos-arm64
+          path: dist/vuze_cuda_render-macos-arm64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release_assets
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release_assets/vuze_cuda_render.exe
+            release_assets/vuze_cuda_render-macos-arm64.zip

@@ -20,7 +20,7 @@ GPU-gyorsított (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) feldolgozó, st
 - **IMU stabilizáció és képjavítás:** `bmdt` TLV telemetria (`500 Hz` IMU, `30 Hz` ISO és záridő), Mahony PI szenzorfúzió automata `kp/ki` értékkel, dinamikus záridő-alapú `sync_ms`, `15 ms` rolling shutter kompenzáció, automata klip-/képszintű fehéregyensúly korrekció (`--auto-wb 1`, lineáris medián kromatikusság csúcsfény-védelemmel és diszkó/színpadi fény védelemmel), `FlatNoise + ISO` alapú automata zajszűrés és zajküszöbös (coring) CAS élesítés, valamint opcionális **2× FPS AI képkocka-interpoláció** (`--interp 1`, **RIFE v4.25**, igény szerinti ~24 MB letöltés, MIT licenc) és **adaptív FastDVDnet AI zajszűrés** (`--ai-denoise 1`, **FastDVDnet**, 5-kockás temporális MP4-hez és `0,85×` szigmájú, `≤ 9,5`-re korlátozott térbeli szűrés JPG-hez, igény szerinti ~9,5 MB letöltés, MIT licenc, `≥10 GB` VRAM).
 - **VLC- és Quest 3-kompatibilis spatial metaadat:** Spatial Media v1 (`exiftool`: `Spherical=true`, `Stitched=true`, `ProjectionType=equirectangular`, `StereoMode=left-right` / `mono`) + szabvány `2:1` `XMP-GPano` (`PoseHeading/Pitch/Roll=0`) JPG fotókhoz (`_180_LR_SBS.jpg` / `_360.jpg`), valamint bináris Spatial Media v2 (`st3d` + `sv3d/equi`) MP4 box injektálás mind **3D 180° SBS** (`st3d=2`, `half_equirectangular`, `0x40000000` bounds), mind **2D 360° `mono`** (`st3d=0`) videóknál.
 - **Hordozható Release binárisok (Windows és macOS Apple Silicon):** beágyazott `uv`-vel első indításkor automatikusan letölti a gépnek megfelelő **PyTorch CUDA (`cu124`)**, **Apple Silicon MPS** vagy **CPU** futtatókörnyezetet, valamint szükség esetén az `ffmpeg`, `ffprobe` és `exiftool` binárisokat. Windowson **10-bit HEVC NVENC**, macOS-en hardveres **10-bit HEVC VideoToolbox** (`hevc_videotoolbox`) enkódert használ.
-- **Automatikus Win + Mac build:** minden új `v*` tag push-ra a GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) automatikusan lefordítja és a Release alá csatolja mind a `vuze_cuda_render.exe` (Windows x64), mind a `vuze_cuda_render-macos-arm64.zip` (macOS Apple Silicon) csomagot.
+- **Automatikus Win + Mac build:** minden új `v*` tag push-ra a GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) automatikusan lefordítja és a Release alá csatolja mind a `vuze_cuda_render.exe` (Windows x64), mind a `vuze_cuda_render-macos.zip` (macOS Universal — Apple Silicon & Intel) csomagot.
 - **CPU fallback:** NVIDIA CUDA nélkül automatikusan CPU / `libx265` módban fut (8 GB-os NVIDIA GPU-n is biztonságosan működik, valós GPU memóriaigény ~2,1–2,3 GB).
 
 ---
@@ -40,11 +40,11 @@ GPU-gyorsított (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) feldolgozó, st
    - `--setup` — futtatókörnyezet újraellenőrzése / javítása
    - `--cpu-runtime` — CPU-s PyTorch kényszerítése (CUDA nélkül)
 
-### B) macOS Apple Silicon (M1–M4)
+### B) macOS Universal (Apple Silicon M1–M4 és Intel)
 
-1. Töltsd le a **`vuze_cuda_render-macos-arm64.zip`** fájlt a [Releases](../../releases) oldalról és csomagold ki.
-2. **Első indítás (aláíratlan bináris / Gatekeeper):** jobb klikk a **`Launch Vuze XR Render.command`** fájlra → **Megnyitás** (vagy Terminálban: `xattr -cr . && ./vuze_cuda_render`).
-3. **Apple Silicon MPS GPU**-t és hardveres **10-bit HEVC (`hevc_videotoolbox`)** enkódert használ. Első indításkor automatikusan letölti a Python 3.12 + PyTorch (MPS) környezetet és a hiányzó `ffmpeg`/`exiftool` eszközöket (gyorsabb opció: `brew install ffmpeg exiftool`).
+1. Töltsd le a **`vuze_cuda_render-macos.zip`** fájlt a [Releases](../../releases) oldalról és csomagold ki.
+2. **Első indítás (macOS Gatekeeper):** jobb klikk a **`Launch Vuze XR Render.command`** fájlra → **Megnyitás** (vagy Terminálban: `xattr -cr . && ./"Launch Vuze XR Render.command"`).
+3. Apple Siliconon **MPS GPU**-t és hardveres **10-bit HEVC (`hevc_videotoolbox`)** enkódert használ (Intel Mac-en CPU módban fut). Első indításkor automatikusan letölti a hivatalos Astral `uv`-t, a Python 3.12 + PyTorch környezetet és a hiányzó `ffmpeg`/`exiftool` eszközöket kizárólag a kicsomagolt mappába (gyorsabb opció: `brew install ffmpeg exiftool`).
 
 ### C) Futtatás forráskódból
 

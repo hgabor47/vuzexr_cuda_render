@@ -122,6 +122,9 @@ def ensure_uv(app_dir):
         _copy_if_changed(payload_uv, dst_uv)
         _chmod_exec(dst_uv)
         return dst_uv
+    if os.path.isfile(dst_uv):
+        _chmod_exec(dst_uv)
+        return dst_uv
     sys_uv = shutil.which("uv") or (shutil.which("uv.exe") if IS_WIN else None)
     if sys_uv:
         return sys_uv

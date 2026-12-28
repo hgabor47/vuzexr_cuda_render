@@ -281,6 +281,11 @@ class AdaptiveFastDVDnet:
         cut_thresh=0.20,
         fade_frames=15,
         model_path=None,
+        min_sigma=5.5,
+        max_sigma=MAX_SAFE_SIGMA,
+        detail_blend=DETAIL_BLEND,
+        force_active=False,
+        allow_low_vram=False,
     ):
         import torch
 
@@ -294,19 +299,25 @@ class AdaptiveFastDVDnet:
         self.cut_thresh = float(cut_thresh)
         self.fade_frames = max(1, int(fade_frames))
         self.pad_x_360 = 32 if self.is_360 else 0
+        self.min_sigma = float(min_sigma)
+        self.max_sigma = float(max_sigma)
+        self.detail_blend = max(0.0, min(1.0, float(detail_blend)))
+        self.force_active = bool(force_active)
 
         if self.use_cuda:
-            total_gb = torch.cuda.get_device_properties(self.device).total_memory / float(1024 ** 3)
-            if total_gb < MIN_VRAM_GB:
-                raise RuntimeError(
-                    f"FastDVDnet (no tiling) requires >= 10 GB CUDA VRAM (detected {total_gb:.1f} GB)."
-                )
+            if not allow_low_vram:
+                total_gb = torch.cuda.get_device_properties(self.device).total_memory / float(1024 ** 3)
+                if total_gb < MIN_VRAM_GB:
+                    raise RuntimeError(
+                        f"FastDVDnet (no tiling) requires >= 10 GB CUDA VRAM (detected {total_gb:.1f} GB)."
+                    )
         elif self.use_mps:
-            ok, gb, reason = check_fastdvdnet_vram()
-            if not ok:
-                raise RuntimeError(reason)
+            if not allow_low_vram:
+                ok, gb, reason = check_fastdvdnet_vram()
+                if not ok:
+                    raise RuntimeError(reason)
         else:
-            raise RuntimeError("FastDVDnet (no tiling) requires a GPU with >= 10 GB VRAM (CUDA) or >= 16 GB unified memory (MPS).")
+            raise RuntimeError("FastDVDnet (no tiling) requires a GPU with CUDA or Apple Silicon MPS.")
 
         self.net_dtype = torch.float16 if self.use_cuda else torch.float32
         weights_path = ensure_fastdvdnet_model(model_path)
@@ -384,7 +395,10 @@ class AdaptiveFastDVDnet:
         s_iso = max(0.0, min(1.0, (iso_f - 220.0) / 1400.0)) if iso_f is not None else 0.0
         s_vis = max(0.0, min(1.0, (115.0 - p25) / 70.0)) * max(0.0, min(1.0, (fn - 2.2) / 6.0))
 
-        if self._active:
+        if self.force_active:
+            self._active = True
+            self._alpha = 1.0
+        elif self._active:
             if (iso_f is None or iso_f < self.iso_thresh_off) and (s_vis < 0.15):
                 self._active = False
         else:
@@ -393,12 +407,14 @@ class AdaptiveFastDVDnet:
 
         target_sigma = 0.0
         if self._active:
-            target_sigma = max(5.5, min(MAX_SAFE_SIGMA, (5.5 + 4.0 * max(s_iso, s_vis)) * self.strength))
+            span = max(0.0, self.max_sigma - self.min_sigma)
+            target_sigma = max(self.min_sigma, min(self.max_sigma, (self.min_sigma + span * max(s_iso, s_vis)) * self.strength))
             if self._sigma_ema is None:
                 self._sigma_ema = target_sigma
             else:
                 self._sigma_ema = 0.90 * self._sigma_ema + 0.10 * target_sigma
-            self._alpha = min(1.0, self._alpha + 1.0 / self.fade_frames)
+            if not self.force_active:
+                self._alpha = min(1.0, self._alpha + 1.0 / self.fade_frames)
         else:
             self._alpha = max(0.0, self._alpha - 1.0 / self.fade_frames)
 
@@ -543,7 +559,7 @@ class AdaptiveFastDVDnet:
             dn_y = torch.cat(ys_out, dim=0)
             dn_uv = torch.cat(uvs_out, dim=0)
 
-        a = max(0.0, min(1.0, float(alpha) * DETAIL_BLEND))
+        a = max(0.0, min(1.0, float(alpha) * self.detail_blend))
         out_y = (item["y"].float() * (1.0 - a) + dn_y.float() * a).to(item["y"].dtype)
         out_uv = (item["uv"].float() * (1.0 - a) + dn_uv.float() * a).to(item["uv"].dtype)
 
@@ -673,7 +689,7 @@ class AdaptiveFastDVDnet:
                 raise
 
             out_rgb = torch.cat(eyes_out, dim=0)
-            out_rgb = (rgb_batch.float() * (1.0 - DETAIL_BLEND) + out_rgb.float() * DETAIL_BLEND).to(rgb_batch.dtype)
+            out_rgb = (rgb_batch.float() * (1.0 - self.detail_blend) + out_rgb.float() * self.detail_blend).to(rgb_batch.dtype)
             if valid_mask is not None:
                 out_rgb = torch.where(valid_mask, out_rgb, rgb_batch)
             return out_rgb, True, float(sigma_still), p25, fn, "applied"

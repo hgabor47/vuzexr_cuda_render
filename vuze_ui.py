@@ -31,6 +31,13 @@ from vuze_fastdvdnet import (
     check_fastdvdnet_vram,
     read_mp4_ai_denoise_map,
 )
+from vuze_upscale import is_span_model_installed, ensure_span_model
+from vuze_vob import (
+    scan_vob_directory,
+    probe_vob_group,
+    decode_vob_preview_rgb,
+    render_vob_group,
+)
 
 SUPPORTED_EXTS = (".mp4", ".mov", ".jpg", ".jpeg")
 RE_RENDER_FRAME = re.compile(r"Renderelve:\s*(\d+)\s*/\s*(\d+)")
@@ -83,6 +90,20 @@ appended below whenever available from package metadata.
   License URL: https://github.com/m-tassano/fastdvdnet/blob/master/LICENSE
   Note: Model weights (~9.5 MB) are NOT bundled inside the executable;
         they are downloaded on demand into `models/` when AI Denoise is enabled.
+
+* SPAN — Swift Parameter-free Attention Network (architecture)
+  Authors: Hongyuan Yu et al.
+  License: Apache License 2.0
+  Source:  https://github.com/hongyuanyu/SPAN
+  License URL: https://github.com/hongyuanyu/SPAN/blob/main/LICENSE
+
+* 2xNomosUni_span_multijpg_ldl (SPAN 2x upscaler weights — on-demand download)
+  Author: Philip Hofmann (Phhofm)
+  License: CC BY 4.0 (Creative Commons Attribution 4.0 International)
+  Source:  https://huggingface.co/Phips/2xNomosUni_span_multijpg_ldl
+  License URL: https://creativecommons.org/licenses/by/4.0/
+  Note: Model weights (~8.5 MB) are NOT bundled inside the executable;
+        they are downloaded on demand into `models/` when 2x Upscale is enabled.
 
 * PyTorch (torch)
   Copyright: Meta Platforms, Inc. and affiliates / PyTorch Contributors
@@ -428,6 +449,7 @@ class VuzeApp:
 
         self.open_dir = None
         self.save_dir = None
+        self.save_dir_manual = False
         # item_id -> dict(path, name, ext, ftype, serial, checked, size_str, date_str, status)
         self.items = {}
 
@@ -453,6 +475,10 @@ class VuzeApp:
         self.rife_downloading = False
         self.ai_denoise_var = tk.BooleanVar(value=False)
         self.fastdvd_downloading = False
+        self.mode_var = tk.StringVar(value="VUZE")
+        self.upscale_var = tk.BooleanVar(value=False)
+        self.upscale_user_override = False
+        self.span_downloading = False
         self.ai_map_data = None
         self.sort_col = "name"
         self.marker_ids = []
@@ -476,40 +502,65 @@ class VuzeApp:
         style.configure("Treeview", rowheight=24)
 
     def _build_layout(self):
-        # Top toolbar
+        # Top toolbar (2 stacked rows: full-width OPEN DIR / SAVE DIR paths)
         top = ttk.Frame(self.root, padding=(8, 8, 8, 4))
         top.pack(fill=tk.X)
+        top.columnconfigure(2, weight=1)
 
-        ttk.Button(top, text="OPEN DIR", width=11, command=self._choose_open_dir).pack(side=tk.LEFT)
-        self.lbl_open_dir = ttk.Label(top, text="(not selected)", foreground="#444444", width=22, anchor=tk.W)
-        self.lbl_open_dir.pack(side=tk.LEFT, padx=(6, 10))
-
-        ttk.Button(top, text="SAVE DIR", width=11, command=self._choose_save_dir).pack(side=tk.LEFT)
-        self.lbl_save_dir = ttk.Label(top, text="(save to OPEN DIR)", foreground="#444444", width=18, anchor=tk.W)
-        self.lbl_save_dir.pack(side=tk.LEFT, padx=(6, 10))
-
-        self.btn_info = ttk.Button(top, text="INFO", width=7, command=self._show_info_dialog)
-        self.btn_info.pack(side=tk.RIGHT, padx=(6, 0))
-        self.btn_stop = ttk.Button(top, text="STOP", width=9, command=self._stop_convert, state=tk.DISABLED)
-        self.btn_stop.pack(side=tk.RIGHT, padx=(6, 0))
-        self.btn_convert = ttk.Button(top, text="CONVERT", width=12, style="Accent.TButton", command=self._start_convert)
-        self.btn_convert.pack(side=tk.RIGHT)
-        interp_label = "2x FPS" if is_rife_model_installed() else "Enable 2x FPS"
-        self.chk_interp = ttk.Checkbutton(
-            top,
-            text=interp_label,
-            variable=self.interp_var,
-            command=self._on_toggle_interp,
+        mode_frame = ttk.Frame(top)
+        mode_frame.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(mode_frame, text="Mode:").pack(side=tk.LEFT, padx=(0, 3))
+        self.cmb_mode = ttk.Combobox(
+            mode_frame, textvariable=self.mode_var, values=("VUZE", "VOB"),
+            state="readonly", width=6,
         )
-        self.chk_interp.pack(side=tk.RIGHT, padx=(0, 10))
+        self.cmb_mode.pack(side=tk.LEFT)
+        self.cmb_mode.bind("<<ComboboxSelected>>", self._on_mode_changed)
+
+        ttk.Button(top, text="OPEN DIR", width=10, command=self._choose_open_dir).grid(row=0, column=1, sticky="w")
+        self.lbl_open_dir = ttk.Label(top, text="(not selected)", foreground="#444444", anchor=tk.W)
+        self.lbl_open_dir.grid(row=0, column=2, sticky="ew", padx=(6, 12))
+
+        opts_frame = ttk.Frame(top)
+        opts_frame.grid(row=0, column=3, sticky="e")
+        up_label = "2x Upscale" if is_span_model_installed() else "Enable 2x Upscale"
+        self.chk_upscale = ttk.Checkbutton(
+            opts_frame,
+            text=up_label,
+            variable=self.upscale_var,
+            command=self._on_toggle_upscale,
+            state=tk.DISABLED,
+        )
+        self.chk_upscale.pack(side=tk.LEFT, padx=(0, 10))
         ai_dn_label = "AI Denoise" if is_fastdvdnet_model_installed() else "Enable AI Denoise"
         self.chk_ai_denoise = ttk.Checkbutton(
-            top,
+            opts_frame,
             text=ai_dn_label,
             variable=self.ai_denoise_var,
             command=self._on_toggle_ai_denoise,
         )
-        self.chk_ai_denoise.pack(side=tk.RIGHT, padx=(0, 10))
+        self.chk_ai_denoise.pack(side=tk.LEFT, padx=(0, 10))
+        interp_label = "2x FPS" if is_rife_model_installed() else "Enable 2x FPS"
+        self.chk_interp = ttk.Checkbutton(
+            opts_frame,
+            text=interp_label,
+            variable=self.interp_var,
+            command=self._on_toggle_interp,
+        )
+        self.chk_interp.pack(side=tk.LEFT)
+
+        ttk.Button(top, text="SAVE DIR", width=10, command=self._choose_save_dir).grid(row=1, column=1, sticky="w", pady=(4, 0))
+        self.lbl_save_dir = ttk.Label(top, text="(auto: OPEN DIR\\SAVE)", foreground="#444444", anchor=tk.W)
+        self.lbl_save_dir.grid(row=1, column=2, sticky="ew", padx=(6, 12), pady=(4, 0))
+
+        act_frame = ttk.Frame(top)
+        act_frame.grid(row=1, column=3, sticky="e", pady=(4, 0))
+        self.btn_convert = ttk.Button(act_frame, text="CONVERT", width=11, style="Accent.TButton", command=self._start_convert)
+        self.btn_convert.pack(side=tk.LEFT)
+        self.btn_stop = ttk.Button(act_frame, text="STOP", width=8, command=self._stop_convert, state=tk.DISABLED)
+        self.btn_stop.pack(side=tk.LEFT, padx=(5, 0))
+        self.btn_info = ttk.Button(act_frame, text="INFO", width=6, command=self._show_info_dialog)
+        self.btn_info.pack(side=tk.LEFT, padx=(5, 0))
 
         # Center split pane
         paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
@@ -657,25 +708,84 @@ class VuzeApp:
     def _choose_save_dir(self):
         if self.worker_busy:
             return
-        d = filedialog.askdirectory(initialdir=self.save_dir or self.open_dir or os.getcwd(), title="Select Output Folder (SAVE DIR)")
+        init_d = self.save_dir if (self.save_dir and os.path.isdir(self.save_dir)) else (self.open_dir or os.getcwd())
+        d = filedialog.askdirectory(initialdir=init_d, title="Select Output Folder (SAVE DIR)")
         if d:
-            self.save_dir = d
-            self.lbl_save_dir.configure(text=self._short_path(d))
-            self._append_log(f"SAVE DIR: {d}")
+            self.save_dir_manual = True
+            self.save_dir = os.path.abspath(d)
+            self.lbl_save_dir.configure(text=self.save_dir)
+            self._append_log(f"SAVE DIR: {self.save_dir}")
 
     @staticmethod
     def _short_path(p, max_len=40):
         return p if len(p) <= max_len else ("..." + p[-(max_len - 3):])
 
+    def _on_mode_changed(self, _event=None):
+        if self.worker_busy:
+            return
+        mode = self.mode_var.get()
+        self.upscale_user_override = False
+        if mode == "VOB":
+            self.chk_upscale.configure(state=tk.NORMAL)
+            self._append_log("Mode switched to VOB (DVD VIDEO_TS / VHS restoration).")
+        else:
+            self.upscale_var.set(False)
+            self.chk_upscale.configure(state=tk.DISABLED)
+            self._append_log("Mode switched to VUZE (Vuze XR 3D 180° / 2D 360°).")
+        if self.open_dir and os.path.isdir(self.open_dir):
+            self.load_directory(self.open_dir)
+
     def load_directory(self, directory):
         self.open_dir = os.path.abspath(directory)
-        self.lbl_open_dir.configure(text=self._short_path(self.open_dir))
-        if not self.save_dir:
-            self.lbl_save_dir.configure(text=f"(OPEN DIR: {self._short_path(self.open_dir, 24)})")
+        self.lbl_open_dir.configure(text=self.open_dir)
+        if not self.save_dir_manual:
+            self.save_dir = os.path.join(self.open_dir, "SAVE")
+            self.lbl_save_dir.configure(text=self.save_dir)
 
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         self.items.clear()
+        self.upscale_user_override = False
+
+        mode = self.mode_var.get()
+        self.scan_gen += 1
+        gen = self.scan_gen
+
+        if mode == "VOB":
+            vob_groups = scan_vob_directory(self.open_dir)
+            scan_jobs = []
+            for grp in vob_groups:
+                size_str = _fmt_size(grp["size_bytes"])
+                date_str = datetime.fromtimestamp(grp["mtime"]).strftime("%Y-%m-%d %H:%M") if grp["mtime"] > 0 else "—"
+                iid = self.tree.insert("", tk.END, values=(grp["name"], "VOB", "—", "—", size_str, date_str, ""))
+                self.items[iid] = {
+                    "mode": "VOB",
+                    "path": grp["vob_paths"][0],
+                    "vob_paths": grp["vob_paths"],
+                    "out_stem": grp["out_stem"],
+                    "name": grp["name"],
+                    "ext": ".vob",
+                    "ftype": "VOB",
+                    "fps_val": None,
+                    "fps_str": "—",
+                    "serial": "",
+                    "fix": "—",
+                    "fix_cnt": 0,
+                    "is_raw": True,
+                    "vob_info": None,
+                    "size_bytes": int(grp["size_bytes"]),
+                    "size_str": size_str,
+                    "mtime": float(grp["mtime"]),
+                    "date_str": date_str,
+                    "status": "",
+                }
+                scan_jobs.append((iid, grp["vob_paths"]))
+            self._update_column_headers()
+            self._update_count()
+            self._append_log(f"OPEN DIR (VOB): {self.open_dir} ({len(scan_jobs)} title sets / files)")
+            if scan_jobs:
+                threading.Thread(target=self._scan_vob_worker, args=(gen, scan_jobs), daemon=True).start()
+            return
 
         entries = []
         try:
@@ -700,6 +810,7 @@ class VuzeApp:
             init_type = "JPG" if ext in (".jpg", ".jpeg") else "MP4"
             iid = self.tree.insert("", tk.END, values=(name, init_type, "—", "", size_str, date_str, ""))
             self.items[iid] = {
+                "mode": "VUZE",
                 "path": full,
                 "name": name,
                 "ext": ext,
@@ -722,10 +833,18 @@ class VuzeApp:
         self._update_count()
         self._append_log(f"OPEN DIR: {self.open_dir} ({len(entries)} files)")
 
-        self.scan_gen += 1
-        gen = self.scan_gen
         if entries:
             threading.Thread(target=self._scan_types_worker, args=(gen, entries), daemon=True).start()
+
+    def _scan_vob_worker(self, gen, scan_jobs):
+        for iid, vob_paths in scan_jobs:
+            if gen != self.scan_gen:
+                return
+            try:
+                vinfo = probe_vob_group(vob_paths)
+                self.ui_queue.put(("vob_meta", (gen, iid, vinfo)))
+            except Exception as exc:
+                self.ui_queue.put(("log", f"VOB probe error ({os.path.basename(vob_paths[0])}): {exc}"))
 
     def _scan_types_worker(self, gen, entries):
         jpg_entries = [(iid, p) for iid, p, ext in entries if ext in (".jpg", ".jpeg")]
@@ -957,7 +1076,31 @@ class VuzeApp:
         info = self.items.get(target_iid)
         if not info:
             return
+        if info.get("mode") == "VOB":
+            self.load_vob_preview(info["vob_paths"], ftype=info["ftype"], display_name=info["name"])
+            return
         self.load_preview(info["path"], ftype=info["ftype"], serial=info["serial"])
+
+    def load_vob_preview(self, vob_paths, ftype="VOB", display_name=""):
+        self.spot_mode = False
+        self.picked_seed = None
+        self.saved_fix_points = []
+        self._clear_markers()
+        self.canvas.configure(cursor="")
+        self.btn_save_spot.configure(state=tk.DISABLED)
+        self.btn_delete_spot.configure(state=tk.DISABLED)
+        self.btn_spot_mode.configure(state=tk.DISABLED, text="Mark Lens Damage")
+        self.lbl_spot_info.configure(text="")
+        self.lbl_preview_info.configure(text=f"Loading: {display_name or os.path.basename(vob_paths[0])}...")
+
+        def _worker():
+            try:
+                rgb_np, disp_w, disp_h = decode_vob_preview_rgb(vob_paths, max_w=1600, max_h=1200)
+                self.ui_queue.put(("preview_ok", (vob_paths[0], rgb_np, disp_w, disp_h, ftype, "", False, True, [], None)))
+            except Exception as e:
+                self.ui_queue.put(("preview_err", (vob_paths[0], str(e))))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def load_preview(self, path, ftype="", serial=""):
         self.spot_mode = False
@@ -1032,6 +1175,9 @@ class VuzeApp:
         elif not is_video:
             self.btn_spot_mode.configure(state=tk.DISABLED, text="Mark Lens Damage")
             self.lbl_spot_info.configure(text=f"{ft}: view-only preview (not a raw Vuze XR JPG).")
+        elif self.mode_var.get() == "VOB":
+            self.btn_spot_mode.configure(state=tk.DISABLED, text="Mark Lens Damage")
+            self.lbl_spot_info.configure(text="VOB mode preview (Lens Damage Fix is for Vuze XR only).")
         else:
             self.btn_spot_mode.configure(state=tk.DISABLED, text="Mark Lens Damage")
             self.lbl_spot_info.configure(text="Video preview (calibrate Lens Damage Fix on a 3D 180° JPG).")
@@ -1431,16 +1577,17 @@ class VuzeApp:
             self.ui_queue.put(("rife_dl_done", (False, str(exc))))
 
     def _on_toggle_ai_denoise(self):
-        if self.worker_busy or self.rife_downloading or self.fastdvd_downloading:
+        if self.worker_busy or self.rife_downloading or self.fastdvd_downloading or self.span_downloading:
             self.ai_denoise_var.set(not self.ai_denoise_var.get())
             return
         if not self.ai_denoise_var.get():
             return
-        vram_ok, _vram_gb, vram_msg = check_fastdvdnet_vram()
-        if not vram_ok:
-            self.ai_denoise_var.set(False)
-            messagebox.showwarning("Insufficient GPU VRAM", vram_msg)
-            return
+        if self.mode_var.get() != "VOB":
+            vram_ok, _vram_gb, vram_msg = check_fastdvdnet_vram()
+            if not vram_ok:
+                self.ai_denoise_var.set(False)
+                messagebox.showwarning("Insufficient GPU VRAM", vram_msg)
+                return
         if is_fastdvdnet_model_installed():
             self.chk_ai_denoise.configure(text="AI Denoise")
             return
@@ -1478,6 +1625,47 @@ class VuzeApp:
         except Exception as exc:
             self.ui_queue.put(("fastdvd_dl_done", (False, str(exc))))
 
+    def _on_toggle_upscale(self):
+        if self.worker_busy or self.rife_downloading or self.fastdvd_downloading or self.span_downloading:
+            self.upscale_var.set(not self.upscale_var.get())
+            return
+        self.upscale_user_override = True
+        if not self.upscale_var.get():
+            return
+        if is_span_model_installed():
+            self.chk_upscale.configure(text="2x Upscale")
+            return
+        ok = messagebox.askyesno(
+            "Enable 2x Upscale (SPAN AI)",
+            "2x Upscale uses 2xNomosUni_span_multijpg_ldl (SPAN architecture,\n"
+            "Apache-2.0 / CC BY 4.0 license) — fast, natural DoF-preserving\n"
+            "2x upscaling ideal for SD DVD/VHS footage (e.g. 720x576 -> 1440x1080).\n\n"
+            "A one-time download of the model weights (~8.5 MB) into the local\n"
+            "'models\\' folder is required.\n\n"
+            "Download the SPAN 2x model and enable 2x Upscale now?",
+        )
+        if not ok:
+            self.upscale_var.set(False)
+            return
+        self.span_downloading = True
+        self._set_busy(True)
+        self.btn_stop.configure(state=tk.DISABLED)
+        self.prog_current.configure(mode="determinate", value=0)
+        self.lbl_overall.configure(text="Downloading SPAN 2x")
+        self.lbl_current.configure(text="Connecting...")
+        self._append_log("Downloading SPAN 2x upscaler model (~8.5 MB)...")
+        threading.Thread(target=self._download_span_worker, daemon=True).start()
+
+    def _download_span_worker(self):
+        try:
+            def _prog(done, total):
+                self.ui_queue.put(("span_dl_progress", (done, total)))
+
+            path = ensure_span_model(progress_cb=_prog)
+            self.ui_queue.put(("span_dl_done", (True, path)))
+        except Exception as exc:
+            self.ui_queue.put(("span_dl_done", (False, str(exc))))
+
     def _set_busy(self, busy):
         self.worker_busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
@@ -1485,6 +1673,8 @@ class VuzeApp:
         self.btn_open_item.configure(state=state)
         self.chk_interp.configure(state=state)
         self.chk_ai_denoise.configure(state=state)
+        self.cmb_mode.configure(state=(tk.DISABLED if busy else "readonly"))
+        self.chk_upscale.configure(state=(state if self.mode_var.get() == "VOB" else tk.DISABLED))
         self.btn_stop.configure(state=tk.NORMAL if busy else tk.DISABLED)
         if busy:
             self.btn_spot_mode.configure(state=tk.DISABLED)
@@ -1519,14 +1709,32 @@ class VuzeApp:
             )
             return
 
-        out_dir = self.save_dir or self.open_dir
+        out_dir = self.save_dir or (os.path.join(self.open_dir, "SAVE") if self.open_dir else None)
         if not out_dir:
             messagebox.showerror("Error", "No output folder selected.")
             return
-        os.makedirs(out_dir, exist_ok=True)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Error", f"Could not create output folder:\n{out_dir}\n\n{exc}")
+            return
 
+        mode = self.mode_var.get()
         use_interp = bool(self.interp_var.get())
         use_ai_denoise = bool(self.ai_denoise_var.get())
+        use_upscale = bool(self.upscale_var.get()) if mode == "VOB" else False
+
+        if mode == "VOB" and use_upscale and not is_span_model_installed():
+            ok = messagebox.askyesno(
+                "Download SPAN 2x Upscaler?",
+                "2x Upscale is enabled automatically for SD (< 600 px) VOB files.\n"
+                "Model: 2xNomosUni_span_multijpg_ldl (SPAN, Apache-2.0 / CC BY 4.0, ~8.5 MB).\n\n"
+                "Download the model now and upscale?\n"
+                "(Choose 'No' to continue with standard GPU bicubic scaling.)",
+            )
+            if not ok:
+                use_upscale = False
+
         self.cancel_event.clear()
         self._set_busy(True)
         self.prog_overall.configure(value=0)
@@ -1536,16 +1744,18 @@ class VuzeApp:
             extras.append("AI Denoise (FastDVDnet)")
         if use_interp:
             extras.append("2x FPS (RIFE v4.25)")
+        if use_upscale:
+            extras.append("2x Upscale (SPAN)")
         extra_note = (", " + ", ".join(extras)) if extras else ""
-        self._append_log(f"--- Starting conversion ({len(selected)} files -> {out_dir}{extra_note}) ---")
+        self._append_log(f"--- Starting conversion [{mode}] ({len(selected)} items -> {out_dir}{extra_note}) ---")
 
         threading.Thread(
             target=self._convert_worker,
-            args=(selected, out_dir, use_interp, use_ai_denoise),
+            args=(selected, out_dir, use_interp, use_ai_denoise, use_upscale, mode),
             daemon=True,
         ).start()
 
-    def _convert_worker(self, selected, out_dir, use_interp=False, use_ai_denoise=False):
+    def _convert_worker(self, selected, out_dir, use_interp=False, use_ai_denoise=False, use_upscale=False, mode="VUZE"):
         from vuze_cuda_render import render_vuze, render_vuze_jpg, extract_vuze_atoms
 
         total = len(selected)
@@ -1561,20 +1771,17 @@ class VuzeApp:
             self.ui_queue.put(("row_status", (iid, "Running")))
             self.ui_queue.put(("progress", (pos, total, 0.0, f"Overall: {pos + 1}/{total}", info["name"])))
 
-            def _on_line(line, _pos=pos, _total=total, _name=info["name"]):
+            def _on_line(line, _pos=pos, _total=total, _name=info["name"], _ext=ext):
                 m = RE_RENDER_FRAME.search(line)
                 if m:
                     cur_f, tot_f = int(m.group(1)), max(int(m.group(2)), 1)
                     frac = min(max(cur_f / tot_f, 0.0), 1.0)
-                    pct = 10.0 + 88.0 * frac if _ext_is_video(ext) else 50.0
+                    pct = 10.0 + 88.0 * frac if _ext in (".mp4", ".mov", ".vob") else 50.0
                     m_dn = RE_AI_DN_LIVE.search(line)
                     dn_txt = f" | AI-DN {m_dn.group(1)}" if m_dn else ""
                     self.ui_queue.put(("progress", (_pos, _total, pct, f"Overall: {_pos + 1}/{_total}", f"{_name} ({cur_f}/{tot_f}){dn_txt}")))
                 elif RE_PASS1_DONE.search(line):
                     self.ui_queue.put(("progress", (_pos, _total, 10.0, f"Overall: {_pos + 1}/{_total}", f"{_name} (Pass 1 done)")))
-
-            def _ext_is_video(e):
-                return e in (".mp4", ".mov")
 
             ai_stats = {"active": 0, "total": 0}
 
@@ -1593,7 +1800,33 @@ class VuzeApp:
             sys.stdout = _QueueLogStream(self.ui_queue, old_stdout, on_line=_on_line)
             try:
                 status_done = "Done"
-                if ext in (".jpg", ".jpeg"):
+                if mode == "VOB" or ext == ".vob":
+                    vpaths = info["vob_paths"]
+                    vinfo = info.get("vob_info") or probe_vob_group(vpaths)
+                    eff_fps = vinfo["out_fps_base"] * (2.0 if (use_interp and vinfo["can_rife"]) else 1.0)
+                    fps_lbl = f"{int(round(eff_fps))}p"
+                    res_tag = "_1080p" if (use_upscale and 500 <= vinfo["height"] < 600) else ("_2x" if use_upscale else "")
+                    out_stem = info.get("out_stem") or stem
+                    out_path = os.path.join(out_dir, f"{out_stem}_{fps_lbl}{res_tag}_hevc.mp4")
+                    if use_upscale and not is_span_model_installed():
+                        ensure_span_model(cancel_event=self.cancel_event)
+                    v_res = render_vob_group(
+                        vpaths,
+                        out_path,
+                        upscale=use_upscale,
+                        ai_denoise=use_ai_denoise,
+                        interp=use_interp,
+                        ai_denoise_cb=(_ai_cb if use_ai_denoise else None),
+                        cancel_event=self.cancel_event,
+                    )
+                    tags = []
+                    if v_res.get("used_upscale"):
+                        tags.append("2x")
+                    if v_res.get("ai_total", 0) > 0:
+                        tags.append("AI")
+                    if tags:
+                        status_done = f"Done ({'+'.join(tags)})"
+                elif ext in (".jpg", ".jpeg"):
                     meta = read_jpg_metadata(inp)
                     w, _ = probe_image_size(inp)
                     suffix = "_360.jpg" if detect_jpg_is_360(meta, w) else "_180_LR_SBS.jpg"
@@ -1675,6 +1908,20 @@ class VuzeApp:
                                 self.tree.selection_remove(iid)
                         self._refresh_row(iid)
                         self._update_count()
+                elif kind == "vob_meta":
+                    gen, iid, vinfo = payload
+                    if gen == self.scan_gen and iid in self.items:
+                        info = self.items[iid]
+                        info["vob_info"] = vinfo
+                        info["ftype"] = vinfo["ftype"]
+                        info["fps_val"] = float(vinfo["out_fps_base"])
+                        info["fps_str"] = vinfo["fps_str_ui"]
+                        info["fix"] = "—"
+                        info["is_raw"] = True
+                        self._refresh_row(iid)
+                        self._update_count()
+                        if vinfo.get("default_upscale") and not self.upscale_user_override and self.mode_var.get() == "VOB":
+                            self.upscale_var.set(True)
                 elif kind == "preview_ok":
                     self._display_preview(payload)
                 elif kind == "preview_err":
@@ -1791,6 +2038,34 @@ class VuzeApp:
                         self.lbl_current.configure(text="Current: —")
                         self._append_log(f"FastDVDnet download failed: {info}")
                         messagebox.showerror("Download Failed", f"Could not download FastDVDnet model:\n\n{info}")
+                elif kind == "span_dl_progress":
+                    done, total = payload
+                    if total > 0:
+                        pct = min(100.0, (done / total) * 100.0)
+                        txt = f"{done / 1048576.0:.1f} / {total / 1048576.0:.1f} MB ({pct:.0f}%)"
+                    else:
+                        pct = 0.0
+                        txt = f"{done / 1048576.0:.1f} MB"
+                    self.prog_current.configure(mode="determinate", value=pct)
+                    self.lbl_current.configure(text=txt)
+                elif kind == "span_dl_done":
+                    ok, info = payload
+                    self.span_downloading = False
+                    self._set_busy(False)
+                    self.prog_current.configure(mode="determinate", value=0)
+                    if ok:
+                        self.chk_upscale.configure(text="2x Upscale")
+                        self.upscale_var.set(True)
+                        self.lbl_overall.configure(text="Overall: Ready")
+                        self.lbl_current.configure(text="Current: —")
+                        self._append_log(f"SPAN 2x model ready: {info}")
+                    else:
+                        self.upscale_var.set(False)
+                        self.chk_upscale.configure(text="Enable 2x Upscale")
+                        self.lbl_overall.configure(text="Overall: Ready")
+                        self.lbl_current.configure(text="Current: —")
+                        self._append_log(f"SPAN 2x download failed: {info}")
+                        messagebox.showerror("Download Failed", f"Could not download SPAN 2x model:\n\n{info}")
                 elif kind == "convert_done":
                     done_ok, total, cancelled = payload
                     self._set_busy(False)
@@ -1857,9 +2132,10 @@ class VuzeApp:
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
         rife_st = "Installed" if is_rife_model_installed() else "Not downloaded"
         fd_st = "Installed" if is_fastdvdnet_model_installed() else "Not downloaded"
+        sp_st = "Installed" if is_span_model_installed() else "Not downloaded"
         ttk.Label(
             hdr,
-            text=f"Python {py_ver}  |  RIFE v4.25: {rife_st}  |  FastDVDnet: {fd_st}",
+            text=f"Python {py_ver}  |  RIFE v4.25: {rife_st}  |  FastDVDnet: {fd_st}  |  SPAN 2x: {sp_st}",
             foreground="#555555",
             font=("Segoe UI", 8),
         ).pack(anchor=tk.W, pady=(4, 0))

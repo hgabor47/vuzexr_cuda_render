@@ -22,6 +22,7 @@ GPU-accelerated (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) processor, stab
 - **Portable single-file Release binaries (Windows & macOS Apple Silicon):** embeds `uv` and automatically downloads the right **PyTorch CUDA (`cu124`)**, **Apple Silicon MPS**, or **CPU** runtime on first launch, plus `ffmpeg`, `ffprobe`, and `exiftool` if not already installed. Windows uses **10-bit HEVC NVENC**; macOS uses hardware **10-bit HEVC VideoToolbox** (`hevc_videotoolbox`).
 - **Automated cross-platform builds:** GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) automatically builds both `vuze_cuda_render.exe` (Windows x64) and `vuze_cuda_render-macos.zip` (macOS Universal — Apple Silicon & Intel) and attaches them to a GitHub Release on every `v*` tag push.
 - **CPU fallback:** automatically falls back to CPU / `libx265` when CUDA is unavailable. Runs comfortably on **8 GB NVIDIA GPUs** (actual peak PyTorch allocation ~2.1–2.3 GB).
+- **DVD VOB / VHS Restoration Mode (`Mode: VOB`):** groups DVD Title Sets (`VTS_XX_1..N.VOB`, skipping menus) into one movie, auto-detects interlacing (`50i/60i → bwdif` true `50p/60p` with RIFE auto-disabled on `≥50 Hz`; `25p/30p` allows RIFE 2× FPS), applies VHS chroma denoise + optional gentle **FastDVDnet** (`sigma 4..6`) before upscaling, and auto-enables optional **SPAN `2×` AI Upscale** (`2xNomosUni_span_multijpg_ldl`, Apache-2.0 / CC BY 4.0, on-demand ~8.5 MB download) when height `< 600 px` (e.g. `720×576 → 1440×1080` square-pixel 10-bit HEVC + AAC 256k).
 
 ---
 
@@ -302,6 +303,8 @@ Produces a single portable **`dist\vuze_cuda_render.exe`** (~24 MB) containing t
 | `vuze_lens_repair.py` | Lens-damage calibration (`calibrate`), stereo JPG repair (`repair-jpg`), and 4p / 3D temporal engines |
 | `vuze_rife.py` | Optional on-demand RIFE v4.25 (`IFNet_HDv3`) 2× FPS AI frame interpolator (MIT license, based on [`hzwer/Practical-RIFE`](https://github.com/hzwer/Practical-RIFE)) |
 | `vuze_fastdvdnet.py` | Optional on-demand adaptive FastDVDnet AI denoiser for MP4 (5-frame temporal) and JPG (spatial `0.85×` sigma, capped at `≤ 9.5`) (MIT license, based on [`m-tassano/fastdvdnet`](https://github.com/m-tassano/fastdvdnet)) |
+| `vuze_upscale.py` | Optional on-demand SPAN `2×` AI upscaler (`2xNomosUni_span_multijpg_ldl`, Apache-2.0 / CC BY 4.0, pure PyTorch + stdlib `.safetensors` loader) |
+| `vuze_vob.py` | DVD `VIDEO_TS` VOB Title Set scanner, `idet` interlacing detector, and GPU VHS restoration engine (`Mode: VOB`) |
 | `vuze_launcher.py` | Lightweight stdlib launcher for the portable EXE (first-run `uv` runtime + FFmpeg/ExifTool bootstrap) |
 | `build_exe.bat` | PyInstaller (`--onefile`) build script |
 | `lens_masks/` | Per-camera sensor masks and defect profile JSONs |

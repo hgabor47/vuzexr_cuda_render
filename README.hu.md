@@ -22,6 +22,7 @@ GPU-gyorsított (**CUDA / PyTorch + 10-bit HEVC Main 10 NVENC**) feldolgozó, st
 - **Hordozható Release binárisok (Windows és macOS Apple Silicon):** beágyazott `uv`-vel első indításkor automatikusan letölti a gépnek megfelelő **PyTorch CUDA (`cu124`)**, **Apple Silicon MPS** vagy **CPU** futtatókörnyezetet, valamint szükség esetén az `ffmpeg`, `ffprobe` és `exiftool` binárisokat. Windowson **10-bit HEVC NVENC**, macOS-en hardveres **10-bit HEVC VideoToolbox** (`hevc_videotoolbox`) enkódert használ.
 - **Automatikus Win + Mac build:** minden új `v*` tag push-ra a GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) automatikusan lefordítja és a Release alá csatolja mind a `vuze_cuda_render.exe` (Windows x64), mind a `vuze_cuda_render-macos.zip` (macOS Universal — Apple Silicon & Intel) csomagot.
 - **CPU fallback:** NVIDIA CUDA nélkül automatikusan CPU / `libx265` módban fut (8 GB-os NVIDIA GPU-n is biztonságosan működik, valós GPU memóriaigény ~2,1–2,3 GB).
+- **DVD VOB / VHS restauráló mód (`Mode: VOB`):** a DVD Title Set részeit (`VTS_XX_1..N.VOB`, menük kihagyásával) egyetlen filmként kezeli, `idet`-tel felismeri a váltottsorosságot (`50i/60i → bwdif` valódi `50p/60p`, `≥50 Hz`-en a RIFE automatikusan kikapcsol; `25p/30p`-nél engedélyezett), VHS színzaj-szűrést és opcionális óvatos **FastDVDnet**-et (`sigma 4..6`) alkalmaz felskálázás előtt, és `600 px` alatti magasságnál alapértelmezettként bekapcsolja az opcionális **SPAN `2×` AI Upscale**-t (`2xNomosUni_span_multijpg_ldl`, Apache-2.0 / CC BY 4.0, ~8,5 MB igény szerinti letöltés; pl. `720×576 → 1440×1080` 10-bit HEVC + AAC 256k).
 
 ---
 
@@ -302,6 +303,8 @@ Az elkészülő **`dist\vuze_cuda_render.exe`** (~24 MB) egyetlen önálló fáj
 | `vuze_lens_repair.py` | Lencsesérülés-kalibráló (`calibrate`), sztereó JPG javító (`repair-jpg`) és 4p / 3D gömbi temporális motor |
 | `vuze_rife.py` | Opcionális, igény szerint letöltődő RIFE v4.25 (`IFNet_HDv3`) 2× FPS AI képkocka-interpoláló (MIT licenc, [`hzwer/Practical-RIFE`](https://github.com/hzwer/Practical-RIFE) alapján) |
 | `vuze_fastdvdnet.py` | Opcionális, igény szerint letöltődő adaptív FastDVDnet AI zajszűrő MP4-hez (5-kockás temporális) és JPG-hez (térbeli `0,85×` szigma, `≤ 9,5`-re korlátozva) (MIT licenc, [`m-tassano/fastdvdnet`](https://github.com/m-tassano/fastdvdnet) alapján) |
+| `vuze_upscale.py` | Opcionális, igény szerint letöltődő SPAN `2×` AI upscaler (`2xNomosUni_span_multijpg_ldl`, Apache-2.0 / CC BY 4.0, tiszta PyTorch + stdlib `.safetensors` betöltő) |
+| `vuze_vob.py` | DVD `VIDEO_TS` VOB Title Set kereső, `idet` váltottsorosság-detektor és GPU VHS restauráló motor (`Mode: VOB`) |
 | `vuze_launcher.py` | Könnyű stdlib launcher a hordozható EXE-hez (első indításos `uv` runtime + FFmpeg/ExifTool telepítő) |
 | `build_exe.bat` | PyInstaller (`--onefile`) fordító szkript |
 | `lens_masks/` | Kamera-szériaszám alapú maszkok és profil JSON fájlok |

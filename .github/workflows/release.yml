@@ -59,7 +59,7 @@ jobs:
         run: |
           rm -rf dist/pkg
           mkdir -p dist/pkg
-          cp vuze_launcher.py vuze_cuda_render.py vuze_lens_repair.py vuze_ui.py vuze_rife.py vuze_fastdvdnet.py dist/pkg/
+          cp vuze_launcher.py vuze_cuda_render.py vuze_lens_repair.py vuze_ui.py vuze_rife.py vuze_fastdvdnet.py vuze_upscale.py vuze_vob.py dist/pkg/
 
           cat << 'EOF' > "dist/pkg/Launch Vuze XR Render.command"
           #!/bin/bash

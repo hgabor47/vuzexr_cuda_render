@@ -185,6 +185,7 @@ def compute_saved_fix_preview_points(
     is_360=False,
     jpg_meta=None,
     masks_dir=DEFAULT_MASKS_DIR,
+    is_raw_dual=False,
 ):
     """
     Pure-CPU projection of saved sensor_center_uv defect centers onto the opened preview image.
@@ -206,6 +207,31 @@ def compute_saved_fix_preview_points(
         return []
 
     pts = []
+    if not is_video and is_raw_dual:
+        half_w = orig_w * 0.5
+        half_h = float(orig_h)
+        lcrp = (parse_crop_pair(jpg_meta.get("Lcrp")) if jpg_meta else None) or [0, 0]
+        rcrp = (parse_crop_pair(jpg_meta.get("Rcrp")) if jpg_meta else None) or [0, 0]
+        for d in defects:
+            uv = d.get("sensor_center_uv")
+            if not uv or len(uv) < 2:
+                continue
+            u_s, v_s = float(uv[0]), float(uv[1])
+            if u_s == 0.0 and v_s == 0.0:
+                continue
+            cam_key = d.get("cam_key", "CAM_0")
+            if cam_key == "CAM_0":
+                px = u_s - rcrp[0]
+                py = v_s - rcrp[1]
+                if 0.0 <= px < half_w and 0.0 <= py < half_h:
+                    pts.append((px, py, d.get("id", cam_key)))
+            else:
+                px = half_w + (u_s - lcrp[0])
+                py = v_s - lcrp[1]
+                if half_w <= px < orig_w and 0.0 <= py < half_h:
+                    pts.append((px, py, d.get("id", cam_key)))
+        return pts
+
     if not is_video:
         cali_txt = jpg_meta.get("Cali") if jpg_meta else None
         cam_set = parse_opencv_yaml_text(cali_txt) if cali_txt else None
@@ -357,6 +383,9 @@ def read_jpg_metadata(jpg_path):
         exiftool, "-j", "-n",
         "-XMP-app:Slno",
         "-XMP-app:Scfg",
+        "-XMP-app:Pmod",
+        "-XMP-app:Lcrp",
+        "-XMP-app:Rcrp",
         "-XMP-exifEX:SerialNumber",
         "-XMP-exifEX:PhotographicSensitivity",
         "-ISO",
@@ -391,6 +420,9 @@ def read_jpg_metadata_batch(jpg_paths):
             exiftool, "-j", "-n",
             "-XMP-app:Scfg",
             "-XMP-app:Slno",
+            "-XMP-app:Pmod",
+            "-XMP-app:Lcrp",
+            "-XMP-app:Rcrp",
             "-XMP-exifEX:SerialNumber",
             "-XMP-GPano:FullPanoWidthPixels",
             "-XMP-GSpherical:Stitched",
@@ -895,6 +927,68 @@ def detect_jpg_is_360(meta, img_w):
                 return True
         except (TypeError, ValueError):
             pass
+    return False
+
+
+def parse_crop_pair(val):
+    """Parse Vuze XMP Lcrp/Rcrp crop string (e.g. '48 84 2880 2880') or sequence into [x0, y0]."""
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        parts = val
+    else:
+        s = str(val).strip()
+        if not s:
+            return None
+        parts = s.split()
+    if len(parts) < 2:
+        return None
+    try:
+        return [int(float(parts[0])), int(float(parts[1]))]
+    except (TypeError, ValueError):
+        return None
+
+
+def find_vuze_jp2_sibling(jpg_path):
+    """Return full path to matching .JP2/.jp2 sibling file for a Vuze XR RAW photo, or None."""
+    if not jpg_path:
+        return None
+    base, _ = os.path.splitext(jpg_path)
+    for ext in (".JP2", ".jp2"):
+        cand = base + ext
+        if os.path.isfile(cand):
+            return cand
+    parent = os.path.dirname(jpg_path) or "."
+    stem_low = os.path.basename(base).lower()
+    try:
+        for name in os.listdir(parent):
+            n_stem, n_ext = os.path.splitext(name)
+            if n_stem.lower() == stem_low and n_ext.lower() == ".jp2":
+                cand = os.path.join(parent, name)
+                if os.path.isfile(cand):
+                    return cand
+    except OSError:
+        return None
+    return None
+
+
+def detect_jpg_is_raw_dual(meta, img_w=0, img_h=0):
+    """Detect Vuze XR RAW dual-fisheye photo (Pmod=raw or square image with Lcrp+Rcrp)."""
+    if not meta:
+        return False
+    pmod = str(meta.get("Pmod") or "").strip().lower()
+    if pmod == "raw":
+        return True
+    lcrp = parse_crop_pair(meta.get("Lcrp"))
+    rcrp = parse_crop_pair(meta.get("Rcrp"))
+    if lcrp is not None and rcrp is not None:
+        try:
+            w = int(float(img_w or meta.get("ImageWidth") or 0))
+            h = int(float(img_h or meta.get("ImageHeight") or 0))
+        except (TypeError, ValueError):
+            return False
+        if w > 0 and h > 0 and abs(w - h) <= 16:
+            return True
     return False
 
 
@@ -2379,10 +2473,29 @@ def _extract_vuze_atoms_local(path):
     return atoms
 
 
+def _get_cam_center_local(cfg):
+    cc = cfg.get("CamCenter")
+    if isinstance(cc, dict) and cc.get("data"):
+        return np.array(cc["data"], dtype=np.float64).reshape(3)
+    t_box = cfg.get("t") if isinstance(cfg.get("t"), dict) else cfg.get("T")
+    r_box = cfg.get("R")
+    if isinstance(t_box, dict) and t_box.get("data") and isinstance(r_box, dict) and r_box.get("data"):
+        R = np.array(r_box["data"], dtype=np.float64).reshape(3, 3)
+        t = np.array(t_box["data"], dtype=np.float64).reshape(3)
+        return -(R.T @ t)
+    return None
+
+
+def _cam0_is_right_local(cam_set):
+    c0 = _get_cam_center_local(cam_set["CAM_0"])
+    c1 = _get_cam_center_local(cam_set["CAM_1"])
+    if c0 is None or c1 is None or c0[0] == c1[0]:
+        return True
+    return float(c0[0]) > float(c1[0])
+
+
 def _resolve_eye_mapping_local(cam_set, lcrp, rcrp):
-    c0x = float(cam_set["CAM_0"]["CamCenter"]["data"][0])
-    c1x = float(cam_set["CAM_1"]["CamCenter"]["data"][0])
-    if c0x > c1x:
+    if _cam0_is_right_local(cam_set):
         return (
             {"stream_idx": 1, "cam_key": "CAM_1", "crop": lcrp},
             {"stream_idx": 0, "cam_key": "CAM_0", "crop": rcrp},
@@ -2553,12 +2666,11 @@ def calibrate_defect_profile(inputs, seed_xy=None, samples=24, serial=None, stre
 
     # Resolve camera key from eye
     if cam_set is not None:
-        c0x = float(cam_set["CAM_0"]["CamCenter"]["data"][0])
-        c1x = float(cam_set["CAM_1"]["CamCenter"]["data"][0])
+        cam0_is_right = _cam0_is_right_local(cam_set)
         if damaged_eye == "right":
-            cam_key = "CAM_0" if c0x > c1x else "CAM_1"
+            cam_key = "CAM_0" if cam0_is_right else "CAM_1"
         else:
-            cam_key = "CAM_1" if c0x > c1x else "CAM_0"
+            cam_key = "CAM_1" if cam0_is_right else "CAM_0"
     else:
         cam_key = "RIGHT" if damaged_eye == "right" else "LEFT"
 
@@ -2804,7 +2916,7 @@ def cmd_calibrate(args):
     )
 
 
-def repair_180_jpg_rgb(rgb_u8, meta, prof, device, strength_mult=1.0, seed_override=None):
+def repair_180_jpg_rgb(rgb_u8, meta, prof, device, strength_mult=1.0, seed_override=None, R_pose=None, auto_refine_mask=True):
     """Apply 4-param planar stereo defect repair to a 3D 180 SBS equirectangular JPG (uint8 HxWx3)."""
     h, w = rgb_u8.shape[:2]
     eye_w, eye_h = w // 2, h
@@ -2820,7 +2932,7 @@ def repair_180_jpg_rgb(rgb_u8, meta, prof, device, strength_mult=1.0, seed_overr
         damaged_eye = d.get("eye", "right")
         if cam_set is not None and d["cam_key"] in cam_set:
             # Vuze XR stitched JPG pixels are un-leveled; PosePitch/PoseRoll are metadata only
-            mask_full = project_sensor_mask_to_equirect(sensor_t, eye_w, eye_h, cam_set[d["cam_key"]], R_pose=None, device=device)
+            mask_full = project_sensor_mask_to_equirect(sensor_t, eye_w, eye_h, cam_set[d["cam_key"]], R_pose=R_pose, device=device)
         else:
             mask_full = F.interpolate(sensor_t, size=(eye_h, eye_w), mode="bilinear", align_corners=False)[0, 0]
 
@@ -2843,7 +2955,7 @@ def repair_180_jpg_rgb(rgb_u8, meta, prof, device, strength_mult=1.0, seed_overr
         strip_h_t = torch.from_numpy(rgb_u8[ly0:ly1, x_base_h + lx0:x_base_h + lx1]).permute(2, 0, 1).unsqueeze(0).to(device).float()
         mask_t = mask_full[ry0:ry1, rx0:rx1].unsqueeze(0).unsqueeze(0)
 
-        if seed_override is None and cam_set is not None:
+        if auto_refine_mask and seed_override is None and cam_set is not None:
             sx, sy, ok = _auto_refine_jpg_mask_offset(roi_d_t, strip_h_t, x_off, y_off, mask_t, damaged_eye, eye_h)
             if ok:
                 mask_t = _shift_mask_tensor(mask_t, sx, sy)

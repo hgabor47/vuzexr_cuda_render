@@ -1,4 +1,5 @@
 import os
+import gc
 import re
 import sys
 import json
@@ -18,6 +19,8 @@ from vuze_lens_repair import (
     read_jpg_metadata_batch,
     probe_image_size,
     detect_jpg_is_360,
+    detect_jpg_is_raw_dual,
+    find_vuze_jp2_sibling,
     calibrate_defect_profile,
     get_defect_count,
     list_defects,
@@ -267,9 +270,28 @@ def _probe_video_streams(path):
     return int(streams[0]["width"]), int(streams[0]["height"]), len(streams)
 
 
-def _decode_preview_rgb(path, max_w=2400, max_h=1200, is_video=False):
+def _decode_preview_rgb(path, max_w=2400, max_h=1200, is_video=False, jp2_path=None):
     max_w = max(320, int(max_w))
     max_h = max(240, int(max_h))
+    if not is_video and jp2_path and os.path.isfile(jp2_path):
+        sw, sh = probe_image_size(path)
+        orig_w, orig_h = sw * 2, sh
+        scale = min(max_w / max(orig_w, 1), max_h / max(orig_h, 1), 1.0)
+        ew = max(2, int(round(sw * scale)))
+        eh = max(2, int(round(sh * scale)))
+        dw, dh = ew * 2, eh
+        cmd = [
+            "ffmpeg", "-v", "error", "-i", path, "-i", jp2_path,
+            "-filter_complex",
+            f"[0:v]scale={ew}:{eh}[a];[1:v]scale={ew}:{eh}[b];[a][b]hstack=inputs=2[v]",
+            "-map", "[v]", "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ]
+        raw = subprocess.check_output(cmd)
+        expected = dw * dh * 3
+        if len(raw) < expected:
+            raise RuntimeError("Failed to decode RAW JPG+JP2 preview.")
+        rgb = np.frombuffer(raw[:expected], dtype=np.uint8).reshape(dh, dw, 3).copy()
+        return rgb, orig_w, orig_h
     if not is_video:
         orig_w, orig_h = probe_image_size(path)
         scale = min(max_w / max(orig_w, 1), max_h / max(orig_h, 1), 1.0)
@@ -861,15 +883,25 @@ class VuzeApp:
                 key = os.path.normcase(os.path.abspath(p))
                 meta = meta_map.get(key, {})
                 img_w = meta.get("ImageWidth") or 0
+                img_h = meta.get("ImageHeight") or 0
                 is_360 = detect_jpg_is_360(meta, img_w)
+                is_raw_dual = detect_jpg_is_raw_dual(meta, img_w, img_h)
                 serial = str(meta.get("Slno") or meta.get("SerialNumber") or "").strip()
                 has_vuze = bool(meta.get("Scfg") or meta.get("Slno"))
                 stem = os.path.splitext(os.path.basename(p))[0]
                 stitched_val = str(meta.get("Stitched") or "").strip().lower()
                 is_rendered = (stitched_val in ("true", "1")) or bool(RE_RENDERED_JPG_STEM.search(stem))
                 if has_vuze and not is_rendered:
-                    ftype = "2D 360 JPG" if is_360 else "3D 180 JPG"
-                    is_raw = True
+                    if is_raw_dual:
+                        if find_vuze_jp2_sibling(p):
+                            ftype = "2D 360 RAW JPG" if is_360 else "3D 180 RAW JPG"
+                            is_raw = True
+                        else:
+                            ftype = "RAW JPG (no JP2)"
+                            is_raw = False
+                    else:
+                        ftype = "2D 360 JPG" if is_360 else "3D 180 JPG"
+                        is_raw = True
                 elif is_rendered and (has_vuze or stitched_val in ("true", "1")):
                     ftype = "Rendered JPG"
                     is_raw = False
@@ -1118,24 +1150,39 @@ class VuzeApp:
 
         def _worker():
             try:
-                rgb_np, orig_w, orig_h = _decode_preview_rgb(path, max_w=2400, max_h=1200, is_video=is_video)
                 ser = serial
                 ft = ftype
                 is_360 = False
+                is_raw_dual = False
+                jp2_path = None
                 meta = None
                 if not is_video:
                     meta = read_jpg_metadata(path)
-                    is_360 = detect_jpg_is_360(meta, orig_w)
-                    ft = "2D 360 JPG" if is_360 else "3D 180 JPG"
+                    is_raw_dual = detect_jpg_is_raw_dual(meta)
+                    jp2_path = find_vuze_jp2_sibling(path) if is_raw_dual else None
+                    rgb_np, orig_w, orig_h = _decode_preview_rgb(
+                        path, max_w=2400, max_h=1200, is_video=False, jp2_path=jp2_path
+                    )
+                    is_360 = detect_jpg_is_360(meta, meta.get("ImageWidth") or orig_w)
+                    if ft not in ("Rendered JPG", "Other JPG"):
+                        if is_raw_dual:
+                            if jp2_path:
+                                ft = "2D 360 RAW JPG" if is_360 else "3D 180 RAW JPG"
+                            else:
+                                ft = "RAW JPG (no JP2)"
+                        else:
+                            ft = "2D 360 JPG" if is_360 else "3D 180 JPG"
                     if not ser:
                         ser = str(meta.get("Slno") or meta.get("SerialNumber") or "").strip()
                 else:
+                    rgb_np, orig_w, orig_h = _decode_preview_rgb(path, max_w=2400, max_h=1200, is_video=True)
                     if not ser or ft in ("", "MP4"):
                         ft, ser = _read_mp4_type_serial(path)
                     is_360 = (ft == "2D 360 MP4")
                 ai_map = read_mp4_ai_denoise_map(path) if is_video else None
                 fix_pts = compute_saved_fix_preview_points(
-                    path, ser, orig_w, orig_h, is_video=is_video, is_360=is_360, jpg_meta=meta
+                    path, ser, orig_w, orig_h, is_video=is_video, is_360=is_360, jpg_meta=meta,
+                    is_raw_dual=bool(is_raw_dual and jp2_path),
                 )
                 self.ui_queue.put(("preview_ok", (path, rgb_np, orig_w, orig_h, ft, ser, is_360, is_video, fix_pts, ai_map)))
             except Exception as e:
@@ -1166,7 +1213,10 @@ class VuzeApp:
         self._update_profile_ui()
         self._set_ai_map(ai_map)
 
-        if not is_video and not is_360 and ft == "3D 180 JPG":
+        if not is_video and ft in ("3D 180 RAW JPG", "2D 360 RAW JPG"):
+            self.btn_spot_mode.configure(state=tk.DISABLED, text="Mark Lens Damage")
+            self.lbl_spot_info.configure(text="RAW JPG+JP2 pair preview (calibrate Lens Damage Fix on a stitched 3D 180° JPG).")
+        elif not is_video and not is_360 and ft == "3D 180 JPG":
             self.btn_spot_mode.configure(state=tk.NORMAL, text="Mark Lens Damage")
             self.lbl_spot_info.configure(text="Click 'Mark Lens Damage' to mark the damage center (keep spots minimal — compute intensive).")
         elif not is_video and ft == "2D 360 JPG":
@@ -1434,6 +1484,13 @@ class VuzeApp:
             finally:
                 sys.stdout.flush()
                 sys.stdout = old_stdout
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1869,6 +1926,13 @@ class VuzeApp:
             finally:
                 sys.stdout.flush()
                 sys.stdout = old_stdout
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
         self.ui_queue.put(("convert_done", (done_ok, total, self.cancel_event.is_set())))
 

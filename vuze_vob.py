@@ -499,6 +499,7 @@ def render_vob_group(
             "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
             "-multipass", "qres", "-spatial-aq", "1", "-aq-strength", "8",
             "-temporal-aq", "1", "-rc-lookahead", "32", "-b_ref_mode", "middle",
+            "-tag:v", "hvc1",
         ]
     elif sys.platform == "darwin" and _ffmpeg_has_encoder("hevc_videotoolbox"):
         vt_q = max(25, min(90, int(round(100 - cq * 1.8))))
@@ -514,11 +515,11 @@ def render_vob_group(
         if bit10:
             in_pix_fmt = "yuv420p10le"
             out_pix_fmt = "yuv420p10le"
-            v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq), "-profile:v", "main10"]
+            v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq), "-profile:v", "main10", "-tag:v", "hvc1"]
         else:
             in_pix_fmt = "yuv420p"
             out_pix_fmt = "yuv420p"
-            v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq)]
+            v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq), "-tag:v", "hvc1"]
 
     sh_eff = (0.35 if use_upscale else 0.32) if (sharpen is None) else float(sharpen)
     if sharpen == 0.25 and use_upscale:
@@ -878,6 +879,7 @@ def remove_deterministic_grain_mp4(in_mp4, out_mp4, cq=17, bit10=True, cancel_ev
             "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
             "-multipass", "qres", "-spatial-aq", "1", "-aq-strength", "8",
             "-temporal-aq", "1", "-rc-lookahead", "32", "-b_ref_mode", "middle",
+            "-tag:v", "hvc1",
         ]
     elif sys.platform == "darwin" and _ffmpeg_has_encoder("hevc_videotoolbox"):
         vt_q = max(25, min(90, int(round(100 - cq * 1.8))))
@@ -889,7 +891,7 @@ def remove_deterministic_grain_mp4(in_mp4, out_mp4, cq=17, bit10=True, cancel_ev
         in_pix_fmt = "yuv420p10le" if bit10 else "yuv420p"
         out_pix_fmt = in_pix_fmt
         prof = ["-profile:v", "main10"] if bit10 else []
-        v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq)] + prof
+        v_enc_args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq), "-tag:v", "hvc1"] + prof
 
     dec_cmd = ["ffmpeg", "-v", "error", "-i", in_mp4, "-an", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-"]
     enc_cmd = [

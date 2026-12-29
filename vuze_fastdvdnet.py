@@ -276,8 +276,8 @@ class AdaptiveFastDVDnet:
         device,
         is_360=False,
         strength=1.0,
-        iso_thresh_on=280.0,
-        iso_thresh_off=230.0,
+        iso_thresh_on=400.0,
+        iso_thresh_off=320.0,
         cut_thresh=0.20,
         fade_frames=15,
         model_path=None,
@@ -392,7 +392,7 @@ class AdaptiveFastDVDnet:
             fn = 0.0
 
         iso_f = float(iso_val) if (iso_val is not None and iso_val > 0) else None
-        s_iso = max(0.0, min(1.0, (iso_f - 220.0) / 1400.0)) if iso_f is not None else 0.0
+        s_iso = max(0.0, min(1.0, (iso_f - 320.0) / 1400.0)) if iso_f is not None else 0.0
         s_vis = max(0.0, min(1.0, (115.0 - p25) / 70.0)) * max(0.0, min(1.0, (fn - 2.2) / 6.0))
 
         if self.force_active:

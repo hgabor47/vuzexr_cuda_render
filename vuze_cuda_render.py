@@ -7,9 +7,11 @@ import math
 import queue
 import shutil
 import struct
+import tempfile
 import argparse
 import threading
 import subprocess
+from datetime import datetime, timezone
 import numpy as np
 import yaml
 import torch
@@ -82,12 +84,65 @@ def extract_vuze_atoms(path): # cali, bmdt, crop es konfig atomok kinyerese
     return atoms # kinyert atomok visszaadasa
 
 
+def _normalize_vuze_cam_set(data):
+    """Normalize Vuze XR calibration YAML across firmware V1/V2/V3 schemas."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid calibration YAML (expected mapping).")
+    cam_set = data.get("CamModel_V2_Set")
+    if not isinstance(cam_set, dict):
+        cam_set = next(
+            (v for v in data.values() if isinstance(v, dict) and "CAM_0" in v),
+            None,
+        )
+    if not isinstance(cam_set, dict):
+        raise ValueError(f"Missing CamModel_V2_Set / CAM_0 in calibration YAML (keys={list(data.keys())}).")
+
+    warned_legacy = False
+    for cfg in cam_set.values():
+        if not isinstance(cfg, dict):
+            continue
+        for mk in ("K", "R", "t", "CamCenter"):
+            val = cfg.get(mk)
+            if isinstance(val, list):
+                cfg[mk] = {"data": val}
+        if "DistortionCoeffs_0" in cfg:
+            for idx in range(1, 5):
+                cfg.setdefault(f"DistortionCoeffs_{idx}", 0.0)
+            cfg.setdefault("_fisheye_d6", 0.0)
+            cfg.setdefault("_fisheye_d8", 0.0)
+        else:
+            raw_dc = cfg.get("DistortionCoeffs")
+            if isinstance(raw_dc, dict):
+                dc_vals = list(raw_dc.get("data") or [])
+            elif isinstance(raw_dc, list):
+                dc_vals = list(raw_dc)
+            else:
+                dc_vals = []
+            dc = [float(dc_vals[i]) if i < len(dc_vals) else 0.0 for i in range(4)]
+            # OpenCV fisheye: r_d = theta * (1 + d0*t^2 + d1*t^4 + d2*t^6 + d3*t^8)
+            cfg["DistortionCoeffs_0"] = 1.0
+            cfg["DistortionCoeffs_1"] = 0.0
+            cfg["DistortionCoeffs_2"] = dc[0]
+            cfg["DistortionCoeffs_3"] = 0.0
+            cfg["DistortionCoeffs_4"] = dc[1]
+            cfg["_fisheye_d6"] = dc[2]
+            cfg["_fisheye_d8"] = dc[3]
+            if not warned_legacy:
+                ver = cfg.get("VERSION", "?")
+                print(
+                    f"INFO: Regebbi Vuze XR kalibracio (VERSION={ver}, nincs DistortionCoeffs_0) "
+                    "-> OpenCV fisheye DistortionCoeffs fallback aktiv."
+                )
+                warned_legacy = True
+    return cam_set
+
+
 def parse_opencv_yaml(raw_bytes): # OpenCV YAML (!!opencv-matrix) beolvasas
     txt = raw_bytes.decode("utf-8", errors="ignore") # dekodolas
     txt = re.sub(r"^%YAML:.*$", "", txt, flags=re.MULTILINE) # YAML direktiva torlese
     txt = txt.replace("!!opencv-matrix", "") # egyedi tag eltavolitasa
     data = yaml.safe_load(txt) # standard yaml parse
-    return data["CamModel_V2_Set"] # CAM_0 es CAM_1 szotar
+    return _normalize_vuze_cam_set(data) # CAM_0 es CAM_1 szotar
 
 
 def _parse_bmdt_imu_fallback(bmdt_bytes): # heurisztikus 0x22 IMU keresés (nem TLV teszt/sérült fájlhoz)
@@ -1070,6 +1125,8 @@ def prepare_batched_cam_params(cam_cfgs, crops, device): # kamera parameterek eg
         "k2": vec([float(cfg["DistortionCoeffs_2"]) for cfg in cam_cfgs]),
         "k3": vec([float(cfg["DistortionCoeffs_3"]) for cfg in cam_cfgs]),
         "k4": vec([float(cfg["DistortionCoeffs_4"]) for cfg in cam_cfgs]),
+        "k6": vec([float(cfg.get("_fisheye_d6", 0.0)) for cfg in cam_cfgs]),
+        "k8": vec([float(cfg.get("_fisheye_d8", 0.0)) for cfg in cam_cfgs]),
         "max_theta": vec([math.radians(float(cfg.get("Fov_deg", 108.0))) for cfg in cam_cfgs]),
         "max_r": vec([float(cfg.get("ImageCircleRadius", 1480.0)) for cfg in cam_cfgs]),
         "oob_val": torch.tensor(-2.0, dtype=torch.float32, device=device),
@@ -1156,6 +1213,11 @@ def _rays_to_fisheye_uv(d_lens, cam_params): # lencse-ter sugar -> (u, v, theta,
             )
         )
     )
+    k6 = cam_params.get("k6")
+    k8 = cam_params.get("k8")
+    if k6 is not None and k8 is not None:
+        t2 = theta * theta
+        r_d = r_d + theta * (t2 * t2 * t2) * (k6 + t2 * k8)
     scale = r_d / r_xy
     dx_px = cam_params["fx"] * x * scale
     dy_px = cam_params["fy"] * y * scale
@@ -2163,7 +2225,153 @@ def inject_mp4_spatial_v2(mp4_path, stereo_mode="mono", is_180=None, udta_atoms=
         raise
 
 
+def _format_capture_dates(ts):
+    dt_local = datetime.fromtimestamp(float(ts)).astimezone()
+    dt_utc = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+    return {
+        "exif_local": dt_local.strftime("%Y:%m:%d %H:%M:%S"),
+        "xmp_local": dt_local.isoformat(timespec="seconds"),
+        "qt_utc": dt_utc.strftime("%Y:%m:%d %H:%M:%S"),
+        "ffmpeg_utc": dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000000Z"),
+    }
+
+
+def update_file_capture_date(path, capture_ts):
+    """Update EXIF/XMP/QuickTime + filesystem timestamps in-place without re-encoding."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".jpg", ".jpeg", ".mp4", ".mov"):
+        return False, f"Unsupported extension: {ext}"
+    if not os.path.isfile(path):
+        return False, f"File not found: {path}"
+    cd = _format_capture_dates(capture_ts)
+    exiftool = find_exiftool()
+    if exiftool:
+        if ext in (".jpg", ".jpeg"):
+            cmd = [
+                exiftool, "-overwrite_original",
+                f"-EXIF:DateTimeOriginal={cd['exif_local']}",
+                f"-EXIF:CreateDate={cd['exif_local']}",
+                f"-EXIF:ModifyDate={cd['exif_local']}",
+                f"-XMP-exif:DateTimeOriginal={cd['exif_local']}",
+                f"-XMP-xmp:CreateDate={cd['xmp_local']}",
+                f"-XMP-xmp:ModifyDate={cd['xmp_local']}",
+                path,
+            ]
+        else:
+            cmd = [
+                exiftool, "-overwrite_original", "-n", "-api", "largefilesupport",
+                f"-QuickTime:CreateDate={cd['qt_utc']}",
+                f"-QuickTime:ModifyDate={cd['qt_utc']}",
+                f"-QuickTime:TrackCreateDate={cd['qt_utc']}",
+                f"-QuickTime:TrackModifyDate={cd['qt_utc']}",
+                f"-QuickTime:MediaCreateDate={cd['qt_utc']}",
+                f"-QuickTime:MediaModifyDate={cd['qt_utc']}",
+                f"-XMP-xmp:CreateDate={cd['xmp_local']}",
+                f"-XMP-xmp:ModifyDate={cd['xmp_local']}",
+                path,
+            ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            return False, (res.stderr or res.stdout or f"exiftool rc={res.returncode}").strip()
+    try:
+        ts = float(capture_ts)
+        os.utime(path, (ts, ts))
+    except OSError as exc:
+        return False, str(exc)
+    return True, ""
+
+
+def update_saved_dates_batch(file_ts_pairs, progress_cb=None, cancel_event=None):
+    """Batch-update EXIF/XMP/QuickTime + filesystem timestamps for already-rendered files."""
+    pairs = [(p, float(ts)) for p, ts in file_ts_pairs if p and os.path.isfile(p)]
+    total = len(pairs)
+    if total == 0:
+        return 0, []
+
+    jpg_pairs = [(p, ts) for p, ts in pairs if os.path.splitext(p)[1].lower() in (".jpg", ".jpeg")]
+    vid_pairs = [(p, ts) for p, ts in pairs if os.path.splitext(p)[1].lower() in (".mp4", ".mov")]
+    ok_cnt = 0
+    done = 0
+    errs = []
+    exiftool = find_exiftool()
+
+    chunk_sz = 12
+    for i in range(0, len(jpg_pairs), chunk_sz):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Date update cancelled.")
+        chunk = jpg_pairs[i:i + chunk_sz]
+        chunk_ok = True
+        if exiftool:
+            tmp_path = None
+            try:
+                lines = []
+                for idx, (p, ts) in enumerate(chunk):
+                    cd = _format_capture_dates(ts)
+                    if idx > 0:
+                        lines.append("-execute")
+                    lines.extend([
+                        "-overwrite_original",
+                        f"-EXIF:DateTimeOriginal={cd['exif_local']}",
+                        f"-EXIF:CreateDate={cd['exif_local']}",
+                        f"-EXIF:ModifyDate={cd['exif_local']}",
+                        f"-XMP-exif:DateTimeOriginal={cd['exif_local']}",
+                        f"-XMP-xmp:CreateDate={cd['xmp_local']}",
+                        f"-XMP-xmp:ModifyDate={cd['xmp_local']}",
+                        p,
+                    ])
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".args", delete=False) as tf:
+                    tf.write("\n".join(lines) + "\n")
+                    tmp_path = tf.name
+                res = subprocess.run(
+                    [exiftool, "-charset", "filename=utf8", "-@", tmp_path],
+                    capture_output=True, text=True,
+                )
+                if res.returncode != 0:
+                    chunk_ok = False
+            except Exception as exc:
+                chunk_ok = False
+                errs.append((os.path.basename(chunk[0][0]), str(exc)))
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
+        for p, ts in chunk:
+            if chunk_ok:
+                try:
+                    os.utime(p, (ts, ts))
+                    ok_cnt += 1
+                except OSError as exc:
+                    errs.append((os.path.basename(p), str(exc)))
+            else:
+                ok_one, err_one = update_file_capture_date(p, ts)
+                if ok_one:
+                    ok_cnt += 1
+                else:
+                    errs.append((os.path.basename(p), err_one))
+            done += 1
+            if progress_cb is not None:
+                progress_cb(done, total, os.path.basename(p))
+
+    for p, ts in vid_pairs:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Date update cancelled.")
+        ok_one, err_one = update_file_capture_date(p, ts)
+        if ok_one:
+            ok_cnt += 1
+        else:
+            errs.append((os.path.basename(p), err_one))
+        done += 1
+        if progress_cb is not None:
+            progress_cb(done, total, os.path.basename(p))
+
+    return ok_cnt, errs
+
+
 def apply_spatial_metadata(mp4_path, stereo_mode="left-right", udta_atoms=None, meta_tags=None): # VLC- es Quest 3-kompatibilis Spatial Media v1 + v2 + Vuze telemetry metadata beleirasa
+    capture_ts = meta_tags.get("capture_ts") if (meta_tags and meta_tags.get("capture_ts") is not None) else None
     exiftool = shutil.which("exiftool") or shutil.which("exiftool.exe")
     if exiftool:
         proj_type = "half_equirectangular" if stereo_mode == "left-right" else "equirectangular"
@@ -2186,6 +2394,18 @@ def apply_spatial_metadata(mp4_path, stereo_mode="left-right", udta_atoms=None, 
             if meta_tags.get("comment"):
                 cmd.append(f"-QuickTime:Comment={meta_tags['comment']}")
                 cmd.append(f"-XMP-dc:Description={meta_tags['comment']}")
+        if capture_ts is not None:
+            cd = _format_capture_dates(capture_ts)
+            cmd += [
+                f"-QuickTime:CreateDate={cd['qt_utc']}",
+                f"-QuickTime:ModifyDate={cd['qt_utc']}",
+                f"-QuickTime:TrackCreateDate={cd['qt_utc']}",
+                f"-QuickTime:TrackModifyDate={cd['qt_utc']}",
+                f"-QuickTime:MediaCreateDate={cd['qt_utc']}",
+                f"-QuickTime:MediaModifyDate={cd['qt_utc']}",
+                f"-XMP-xmp:CreateDate={cd['xmp_local']}",
+                f"-XMP-xmp:ModifyDate={cd['xmp_local']}",
+            ]
         cmd.append(mp4_path)
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode == 0:
@@ -2206,6 +2426,13 @@ def apply_spatial_metadata(mp4_path, stereo_mode="left-right", udta_atoms=None, 
         if stereo_mode in mode_map:
             bounds_note = ", 180 bounds" if stereo_mode == "left-right" else ""
             print(f"Spatial Media v2 (st3d={mode_map[stereo_mode]} + sv3d/equi{bounds_note}) beleirva: {mp4_path}")
+
+    if capture_ts is not None:
+        try:
+            ts = float(capture_ts)
+            os.utime(mp4_path, (ts, ts))
+        except OSError:
+            pass
 
 
 def _put_with_stop(q, item, stop_event):
@@ -2326,7 +2553,15 @@ def render_vuze(
     ai_denoise_strength=1.0,
     ai_denoise_cb=None,
     cancel_event=None,
+    capture_timestamp=None,
 ): # optimalizalt batch-elt CUDA/MPS + 10-bit NVENC/VideoToolbox pipeline
+    if capture_timestamp is not None:
+        eff_capture_ts = float(capture_timestamp)
+    else:
+        try:
+            eff_capture_ts = float(os.stat(mp4_path).st_mtime)
+        except OSError:
+            eff_capture_ts = None
     if eye_size <= 0 or eye_size % 2 != 0:
         raise ValueError(f"Az --eye erteknek pozitiv paros szamnak kell lennie, kapott: {eye_size}")
     if mode not in ("none", "shake", "horizon", "both"):
@@ -2350,8 +2585,8 @@ def render_vuze(
 
     atoms = extract_vuze_atoms(mp4_path)
     cam_set = parse_opencv_yaml(atoms["cali"])
-    lcrp = [int(x) for x in atoms["lcrp"].decode().split()[:2]]
-    rcrp = [int(x) for x in atoms["rcrp"].decode().split()[:2]]
+    lcrp = [int(x) for x in atoms["lcrp"].decode().split()[:2]] if "lcrp" in atoms else [0, 0]
+    rcrp = [int(x) for x in atoms["rcrp"].decode().split()[:2]] if "rcrp" in atoms else [0, 0]
     scfg = atoms.get("scfg", b"180").decode("ascii", errors="ignore").strip()
     is_360 = (scfg == "360")
     if is_360:
@@ -2367,12 +2602,12 @@ def render_vuze(
     bmdt_info = parse_bmdt(atoms["bmdt"]) if "bmdt" in atoms else None
     iso_med = bmdt_info["iso_med"] if bmdt_info is not None else None
 
-    if mode == "none" and rs_ms == 0.0:
+    if (mode == "none" and rs_ms == 0.0) or bmdt_info is None:
+        if bmdt_info is None and (mode != "none" or rs_ms != 0.0):
+            print("FIGYELEM: Nincs bmdt IMU atom a fajlban -> stabilizacio es rolling shutter automatikusan kikapcsolva.")
         stab_mats = [np.eye(3, dtype=np.float32)]
         rs_rotvecs = None
     else:
-        if bmdt_info is None:
-            raise ValueError("Nincs bmdt atom a fajlban (stabilizaciohoz / rolling shutterhez szukseges, vagy hasznalj --stab none).")
         t_imu, gyro, acc = bmdt_info["t"], bmdt_info["gyro"], bmdt_info["acc"]
         if nb_frames <= 0:
             nb_frames = max(int(round((t_imu[-1] - t_imu[0]) * fps)), 1)
@@ -2541,7 +2776,7 @@ def render_vuze(
                 device, is_360=is_360, strength=ai_denoise_strength
             )
             frame_iso = build_frame_iso(bmdt_info, nb_frames, fps)
-            ai_dn_info = f" | AI Denoise=FastDVDnet (ISO>=280/sotet)"
+            ai_dn_info = f" | AI Denoise=FastDVDnet (ISO>=400/sotet)"
         except Exception as exc:
             print(f"FIGYELEM: FastDVDnet kihagyva ({exc}), normal bilaterali szures marad.")
             ai_denoiser = None
@@ -2568,6 +2803,10 @@ def render_vuze(
         gc.collect()
         torch.cuda.empty_cache()
 
+    enc_meta_args = ["-map_metadata", "1"]
+    if eff_capture_ts is not None:
+        enc_meta_args += ["-metadata", f"creation_time={_format_capture_dates(eff_capture_ts)['ffmpeg_utc']}"]
+
     enc = subprocess.Popen(
         [
             "ffmpeg", "-y", "-v", "error",
@@ -2575,8 +2814,7 @@ def render_vuze(
             "-s", f"{out_w}x{out_h}", "-r", out_fps_str,
             "-i", "-", "-i", mp4_path,
             "-map", "0:v:0", "-map", audio_map,
-            "-map_metadata", "1",
-        ] + v_enc_args + [
+        ] + enc_meta_args + v_enc_args + [
             "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709",
             "-pix_fmt", out_pix_fmt, "-c:a", "copy", out_path,
         ],
@@ -3187,6 +3425,8 @@ def render_vuze(
         "serial": serial,
         "comment": "vuze_cuda_render | " + " | ".join(parts),
     }
+    if eff_capture_ts is not None:
+        meta_tags["capture_ts"] = eff_capture_ts
 
     apply_spatial_metadata(out_path, stereo_mode, udta_atoms=(udta_atoms or None), meta_tags=meta_tags)
     if udta_atoms:
@@ -3476,7 +3716,15 @@ def render_vuze_jpg(
     auto_wb=1,
     ai_denoise=False,
     ai_denoise_strength=1.0,
+    capture_timestamp=None,
 ): # Vuze XR 3D 180 SBS es 2D 360 mono JPG feldolgozas GPU-n
+    if capture_timestamp is not None:
+        eff_capture_ts = float(capture_timestamp)
+    else:
+        try:
+            eff_capture_ts = float(os.stat(jpg_path).st_mtime)
+        except OSError:
+            eff_capture_ts = None
     if mode not in ("none", "shake", "horizon", "both"):
         raise ValueError(f"Ismeretlen stabilizacio mod: {mode!r}")
     if sharpen is not None and not (0.0 <= sharpen <= 1.0):
@@ -3695,6 +3943,16 @@ def render_vuze_jpg(
             ]
         if leveled or mode in ("horizon", "both"):
             cmd += ["-XMP-GPano:PosePitchDegrees=0", "-XMP-GPano:PoseRollDegrees=0"]
+        if eff_capture_ts is not None:
+            cd = _format_capture_dates(eff_capture_ts)
+            cmd += [
+                f"-EXIF:DateTimeOriginal={cd['exif_local']}",
+                f"-EXIF:CreateDate={cd['exif_local']}",
+                f"-EXIF:ModifyDate={cd['exif_local']}",
+                f"-XMP-exif:DateTimeOriginal={cd['exif_local']}",
+                f"-XMP-xmp:CreateDate={cd['xmp_local']}",
+                f"-XMP-xmp:ModifyDate={cd['xmp_local']}",
+            ]
         if ai_dn_used:
             note = f"vuze_cuda_render | FastDVDnet(sigma={ai_dn_sigma:.1f})"
             cmd += [f"-Comment={note}", f"-XMP-dc:Description={note}"]
@@ -3704,6 +3962,11 @@ def render_vuze_jpg(
             print(f"FIGYELEM: exiftool hiba ({res.stderr.strip()})")
     else:
         print("FIGYELEM: exiftool nem talalhato a PATH-ban, EXIF/XMP metadata kihagyva.")
+    if eff_capture_ts is not None:
+        try:
+            os.utime(out_path, (eff_capture_ts, eff_capture_ts))
+        except OSError:
+            pass
     print(f"Kesz: {out_path}")
     return {
         "ai_denoise_used": bool(ai_dn_used),

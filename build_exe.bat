@@ -45,6 +45,8 @@ echo === Building portable single-file EXE (launcher + scripts + uv.exe) ===
     --add-data "vuze_fastdvdnet.py;payload" ^
     --add-data "vuze_upscale.py;payload" ^
     --add-data "vuze_vob.py;payload" ^
+    --add-data "vuze_dinov2.py;payload" ^
+    --add-data "vuze_video.py;payload" ^
     --add-binary "%UV_EXE%;payload" ^
     --exclude-module torch ^
     --exclude-module numpy ^

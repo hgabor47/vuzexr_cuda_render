@@ -38,3 +38,5 @@ videotemp/
 # Keep documentation screenshots
 !docs/
 !docs/**
+
+lens_masks/

@@ -442,10 +442,63 @@ def read_jpg_metadata_batch(jpg_paths):
     return out
 
 
+def _normalize_vuze_cam_set(data):
+    """Normalize Vuze XR calibration YAML across firmware V1/V2/V3 schemas."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid calibration YAML (expected mapping).")
+    cam_set = data.get("CamModel_V2_Set")
+    if not isinstance(cam_set, dict):
+        cam_set = next(
+            (v for v in data.values() if isinstance(v, dict) and "CAM_0" in v),
+            None,
+        )
+    if not isinstance(cam_set, dict):
+        raise ValueError(f"Missing CamModel_V2_Set / CAM_0 in calibration YAML (keys={list(data.keys())}).")
+
+    warned_legacy = False
+    for cfg in cam_set.values():
+        if not isinstance(cfg, dict):
+            continue
+        for mk in ("K", "R", "t", "CamCenter"):
+            val = cfg.get(mk)
+            if isinstance(val, list):
+                cfg[mk] = {"data": val}
+        if "DistortionCoeffs_0" in cfg:
+            for idx in range(1, 5):
+                cfg.setdefault(f"DistortionCoeffs_{idx}", 0.0)
+            cfg.setdefault("_fisheye_d6", 0.0)
+            cfg.setdefault("_fisheye_d8", 0.0)
+        else:
+            raw_dc = cfg.get("DistortionCoeffs")
+            if isinstance(raw_dc, dict):
+                dc_vals = list(raw_dc.get("data") or [])
+            elif isinstance(raw_dc, list):
+                dc_vals = list(raw_dc)
+            else:
+                dc_vals = []
+            dc = [float(dc_vals[i]) if i < len(dc_vals) else 0.0 for i in range(4)]
+            # OpenCV fisheye: r_d = theta * (1 + d0*t^2 + d1*t^4 + d2*t^6 + d3*t^8)
+            cfg["DistortionCoeffs_0"] = 1.0
+            cfg["DistortionCoeffs_1"] = 0.0
+            cfg["DistortionCoeffs_2"] = dc[0]
+            cfg["DistortionCoeffs_3"] = 0.0
+            cfg["DistortionCoeffs_4"] = dc[1]
+            cfg["_fisheye_d6"] = dc[2]
+            cfg["_fisheye_d8"] = dc[3]
+            if not warned_legacy:
+                ver = cfg.get("VERSION", "?")
+                print(
+                    f"INFO: Regebbi Vuze XR kalibracio (VERSION={ver}, nincs DistortionCoeffs_0) "
+                    "-> OpenCV fisheye DistortionCoeffs fallback aktiv."
+                )
+                warned_legacy = True
+    return cam_set
+
+
 def parse_opencv_yaml_text(txt):
     txt = re.sub(r"^%YAML:.*$", "", txt, flags=re.MULTILINE)
     txt = txt.replace("!!opencv-matrix", "")
-    return yaml.safe_load(txt)["CamModel_V2_Set"]
+    return _normalize_vuze_cam_set(yaml.safe_load(txt))
 
 
 # ---------------------------------------------------------------------------

@@ -51,6 +51,9 @@ from vuze_video import (
     decode_video_preview_rgb,
     resolve_video_output_path,
     render_video_universal,
+    list_cuda_gpus_fast,
+    get_selected_cuda_index,
+    set_selected_cuda_index,
 )
 
 SUPPORTED_EXTS = (".mp4", ".mov", ".jpg", ".jpeg")
@@ -666,6 +669,13 @@ class VuzeApp:
         self.fastdvd_downloading = False
         self.mode_var = tk.StringVar(value="VUZE")
         self.deflicker_var = tk.StringVar(value="AUTO")
+        self.cuda_gpus = list_cuda_gpus_fast()
+        self.cmb_gpu = None
+        init_gpu = get_selected_cuda_index()
+        if not self.cuda_gpus or init_gpu >= len(self.cuda_gpus):
+            init_gpu = 0
+        self.gpu_var = tk.StringVar(value="")
+        self._gpu_label_to_idx = {}
         self.subfolders_var = tk.BooleanVar(value=False)
         self.upscale_var = tk.BooleanVar(value=False)
         self.upscale_user_override = False
@@ -764,6 +774,26 @@ class VuzeApp:
 
         act_frame = ttk.Frame(top)
         act_frame.grid(row=1, column=3, sticky="e", pady=(4, 0))
+        if len(self.cuda_gpus) >= 2:
+            gpu_frame = ttk.Frame(act_frame)
+            gpu_frame.pack(side=tk.LEFT, padx=(0, 8))
+            ttk.Label(gpu_frame, text="GPU:").pack(side=tk.LEFT, padx=(0, 3))
+            gpu_labels = []
+            self._gpu_label_to_idx = {}
+            for g in self.cuda_gpus:
+                lbl = f"{g['index']}: {g['short_name']} ({g['vram_gb']:.0f}G)"
+                gpu_labels.append(lbl)
+                self._gpu_label_to_idx[lbl] = g["index"]
+            init_gpu = get_selected_cuda_index()
+            if init_gpu >= len(gpu_labels):
+                init_gpu = 0
+            self.gpu_var.set(gpu_labels[init_gpu])
+            self.cmb_gpu = ttk.Combobox(
+                gpu_frame, textvariable=self.gpu_var, values=gpu_labels,
+                state="readonly", width=16,
+            )
+            self.cmb_gpu.pack(side=tk.LEFT)
+            self.cmb_gpu.bind("<<ComboboxSelected>>", self._on_gpu_changed)
         self.btn_convert = ttk.Button(act_frame, text="CONVERT", width=11, style="Accent.TButton", command=self._start_convert)
         self.btn_convert.pack(side=tk.LEFT)
         self.btn_continue = ttk.Button(act_frame, text="CONTINUE", width=10, command=self._start_continue, state=tk.DISABLED)
@@ -938,6 +968,18 @@ class VuzeApp:
     @staticmethod
     def _short_path(p, max_len=40):
         return p if len(p) <= max_len else ("..." + p[-(max_len - 3):])
+
+    def _on_gpu_changed(self, _event=None):
+        if self.worker_busy:
+            return
+        lbl = self.gpu_var.get()
+        idx = self._gpu_label_to_idx.get(lbl, 0)
+        set_selected_cuda_index(idx)
+        info = next((g for g in self.cuda_gpus if g["index"] == idx), None)
+        if info:
+            self._append_log(f"GPU selected: CUDA #{idx} — {info['name']} ({info['vram_gb']:.1f} GB)")
+        else:
+            self._append_log(f"GPU selected: CUDA #{idx}")
 
     def _on_toggle_subfolders(self):
         if self.worker_busy:
@@ -2535,6 +2577,8 @@ class VuzeApp:
         self.chk_interp.configure(state=state)
         self.chk_ai_denoise.configure(state=state)
         self.cmb_mode.configure(state=(tk.DISABLED if busy else "readonly"))
+        if self.cmb_gpu is not None:
+            self.cmb_gpu.configure(state=(tk.DISABLED if busy else "readonly"))
         self.cmb_deflicker.configure(state=(tk.DISABLED if busy else "readonly"))
         self.chk_upscale.configure(state=(state if self.mode_var.get() in ("VOB/VHS", "MKV/MOV") else tk.DISABLED))
         self.chk_subfolders.configure(state=(state if self.mode_var.get() == "MKV/MOV" else tk.DISABLED))

@@ -348,7 +348,7 @@ class SpanUpscaler:
         self.upscale = upscale
         self.scale = upscale
 
-    def upscale_rgb01(self, rgb01):
+    def upscale_rgb01(self, rgb01, out_dtype=None):
         """Upscale [B, 3, H, W] float tensor in [0, 1] -> [B, 3, 2H, 2W] in [0, 1]."""
         import torch
 
@@ -359,7 +359,8 @@ class SpanUpscaler:
                     out = self.net(x)
             else:
                 out = self.net(x)
-            return out.float().clamp(0.0, 1.0)
+            target_dtype = out_dtype if out_dtype is not None else self.net_dtype
+            return out.clamp(0.0, 1.0).to(target_dtype)
 
     def upscale_yuv(self, y_batch, uv_batch, out_wh=None, src_bt601=False):
         """
@@ -370,10 +371,11 @@ class SpanUpscaler:
         import torch.nn.functional as F
 
         out_dtype = y_batch.dtype
+        work_dtype = self.net_dtype
         with torch.no_grad():
-            yf = y_batch.float()
+            yf = y_batch.to(work_dtype)
             uv_up = F.interpolate(
-                uv_batch.float() - 128.0,
+                uv_batch.to(work_dtype) - 128.0,
                 size=(yf.shape[2], yf.shape[3]),
                 mode="bilinear",
                 align_corners=False,
@@ -394,7 +396,7 @@ class SpanUpscaler:
                 b = yf + 1.8556 * u
                 rgb01 = (torch.cat((r, g, b), dim=1).clamp(0.0, 255.0) * (1.0 / 255.0))
 
-            up01 = self.upscale_rgb01(rgb01)
+            up01 = self.upscale_rgb01(rgb01, out_dtype=work_dtype)
             if out_wh is not None:
                 ow, oh = int(out_wh[0]), int(out_wh[1])
                 if up01.shape[3] != ow or up01.shape[2] != oh:

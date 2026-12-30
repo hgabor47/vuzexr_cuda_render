@@ -104,11 +104,18 @@ def _probe_vob_total_duration(vob_paths, fallback_dur=0.0):
     return total if total > 0.0 else float(fallback_dur or 0.0)
 
 
-def _build_vob_encoder_config(use_cuda, bit10=True, cq=17, raw_hevc=False):
+def _build_vob_encoder_config(use_cuda, bit10=True, cq=22, raw_hevc=False, gpu_idx=None):
     from vuze_cuda_render import _ffmpeg_has_encoder
 
     tag_args = [] if raw_hevc else ["-tag:v", "hvc1"]
     if use_cuda:
+        if gpu_idx is None:
+            try:
+                eff_gpu = int(os.environ.get("VUZE_GPU_INDEX", "0"))
+            except ValueError:
+                eff_gpu = 0
+        else:
+            eff_gpu = int(gpu_idx)
         if bit10:
             in_pix_fmt = "p010le"
             out_pix_fmt = "p010le"
@@ -118,7 +125,7 @@ def _build_vob_encoder_config(use_cuda, bit10=True, cq=17, raw_hevc=False):
             out_pix_fmt = "yuv420p"
             profile_args = []
         v_enc_args = [
-            "-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq",
+            "-c:v", "hevc_nvenc", "-gpu", str(eff_gpu), "-preset", "p6", "-tune", "hq",
         ] + profile_args + [
             "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
             "-multipass", "qres", "-spatial-aq", "1", "-aq-strength", "8",
@@ -496,8 +503,9 @@ def _bt601_to_bt709_resize(y_batch, uv_batch, out_w, out_h, is_mps=False):
     import torch.nn.functional as F
 
     out_dtype = y_batch.dtype
-    yf = y_batch.float()
-    uv_up = F.interpolate(uv_batch.float() - 128.0, size=(yf.shape[2], yf.shape[3]), mode="bilinear", align_corners=False)
+    work_dtype = out_dtype
+    yf = y_batch.to(work_dtype)
+    uv_up = F.interpolate(uv_batch.to(work_dtype) - 128.0, size=(yf.shape[2], yf.shape[3]), mode="bilinear", align_corners=False)
     un = uv_up[:, 0:1] * (1.0 / 224.0)
     vn = uv_up[:, 1:2] * (1.0 / 224.0)
     yn = (yf - 16.0) * (1.0 / 219.0)
@@ -535,12 +543,31 @@ def _make_grain_kernel_and_idx(h, w, device):
     return kernel, pix_idx
 
 
-def _deterministic_grain_field(pix_idx, frame_idx, seed, kernel_3x3):
-    """Generate deterministic cross-platform unit-std ~1.3px Gaussian grain [1,1,H,W]."""
+def _read_exact_into(stream, mv):
+    """Read exactly len(mv) bytes into a writable buffer/memoryview without extra copies."""
+    got = 0
+    total = len(mv)
+    while got < total:
+        n = stream.readinto(mv[got:])
+        if not n:
+            return got
+        got += n
+    return got
+
+
+def _deterministic_grain_field(pix_idx, frame_idx, seed, kernel_3x3, batch_size=1):
+    """Generate deterministic cross-platform unit-std ~1.3px Gaussian grain [B,1,H,W]."""
     import torch
     import torch.nn.functional as F
 
-    base = pix_idx + int(frame_idx) * 0x9E3779B1 + int(seed) * 0x85EBCA77
+    b = int(batch_size)
+    if b <= 1:
+        base = pix_idx + int(frame_idx) * 0x9E3779B1 + int(seed) * 0x85EBCA77
+    else:
+        f_idx_t = torch.arange(
+            int(frame_idx), int(frame_idx) + b, device=pix_idx.device, dtype=torch.int64
+        ).view(b, 1, 1, 1)
+        base = pix_idx + f_idx_t * 0x9E3779B1 + int(seed) * 0x85EBCA77
     h1 = _hash32_i64(base ^ 0xA5A5A5A5)
     h2 = _hash32_i64((base + 0xC2B2AE3D) ^ 0x5A5A5A5A)
     u1 = ((h1.float() + 0.5) * (1.0 / 4294967296.0)).clamp(1e-7, 1.0 - 1e-7)
@@ -557,10 +584,9 @@ def _midtone_grain_weight(yf):
 
 def _add_film_grain_luma(y_t, strength, kernel_3x3, pix_idx, frame_idx, seed):
     """Apply subtle, deterministic, midtone-weighted organic monochrome film grain (~1.3 px soft)."""
-    yf = y_t.float()
-    g_soft = _deterministic_grain_field(pix_idx, frame_idx, seed, kernel_3x3)
-    w = _midtone_grain_weight(yf)
-    return (yf + g_soft * (float(strength) * w)).clamp(0.0, 255.0).to(y_t.dtype)
+    g_soft = _deterministic_grain_field(pix_idx, frame_idx, seed, kernel_3x3, batch_size=y_t.shape[0]).to(y_t.dtype)
+    w = _midtone_grain_weight(y_t)
+    return (y_t + g_soft * (float(strength) * w)).clamp(0.0, 255.0)
 
 
 class AdaptiveVhsDeflicker:
@@ -617,32 +643,61 @@ class AdaptiveVhsDeflicker:
         import torch
         import torch.nn.functional as F
 
-        yf = y_t.float()
-        uvf = uv_t.float()
+        yf = y_t.to(self.aux_dtype)
+        uvf = uv_t.to(self.aux_dtype)
         yuv = F.avg_pool2d(yf, kernel_size=2, stride=2)  # [1, 1, UH, UW]
         yb = F.avg_pool2d(yuv, kernel_size=5, stride=1, padding=2)  # [1, 1, UH, UW]
         pad = F.pad(yb, (1, 1, 1, 1), mode="replicate")
         gx = 0.5 * (pad[:, :, 1:-1, 2:] - pad[:, :, 1:-1, :-2])
         gy = 0.5 * (pad[:, :, 2:, 1:-1] - pad[:, :, :-2, 1:-1])
-        gb = torch.sqrt(gx * gx + gy * gy + 1e-6)
+        gb = torch.sqrt(gx * gx + gy * gy + 1e-4)
 
         yb_2d = yb[0, 0]
         gb_2d = gb[0, 0]
         if self._prev_yb is None:
-            cut_from_prev = False
+            cut_mad_t = torch.zeros((1,), device=yb_2d.device, dtype=self.aux_dtype)
         else:
-            cut_from_prev = float((yb_2d - self._prev_yb).abs().mean().item()) > self.cut_thresh
+            cut_mad_t = (yb_2d - self._prev_yb).abs().mean().reshape(1)
         self._prev_yb = yb_2d.detach()
 
-        sm_y = sm_u = sm_v = None
+        sm_packed_t = None
         if self.mode == "auto":
-            sm_y = F.adaptive_avg_pool2d(yuv, (24, 32))[0, 0].cpu().numpy().astype("float32", copy=False)
-            sm_uv = F.adaptive_avg_pool2d(uvf, (24, 32))[0].cpu().numpy().astype("float32", copy=False)
-            sm_u = sm_uv[0]
-            sm_v = sm_uv[1]
-        return yb_2d.to(self.aux_dtype), gb_2d.to(self.aux_dtype), cut_from_prev, sm_y, sm_u, sm_v
+            # Keep FFT probes on GPU and lazily drain them in a single batched D2H copy
+            sm_y_t = F.adaptive_avg_pool2d(yuv, (24, 32)).reshape(-1)
+            sm_uv_t = F.adaptive_avg_pool2d(uvf, (24, 32)).reshape(-1)
+            sm_packed_t = torch.cat((sm_y_t, sm_uv_t), dim=0)
+        return yb_2d, gb_2d, cut_mad_t, sm_packed_t
+
+    def _resolve_pending_cpu(self):
+        import torch
+
+        pending_idxs = [k for k, e in enumerate(self.buf) if e[5] is None]
+        if not pending_idxs:
+            return
+        mads_t = torch.stack([self.buf[k][9] for k in pending_idxs], dim=0)  # [M, 1]
+        if self.mode == "auto":
+            sms_t = torch.stack([self.buf[k][10] for k in pending_idxs], dim=0)  # [M, 3*24*32]
+            packed_np = torch.cat((mads_t, sms_t), dim=1).float().cpu().numpy()
+            n_cell = 24 * 32
+            for row_i, k in enumerate(pending_idxs):
+                row = packed_np[row_i]
+                entry = self.buf[k]
+                entry[5] = bool(row[0] > self.cut_thresh)
+                entry[6] = row[1 : 1 + n_cell].reshape(24, 32)
+                entry[7] = row[1 + n_cell : 1 + 2 * n_cell].reshape(24, 32)
+                entry[8] = row[1 + 2 * n_cell : 1 + 3 * n_cell].reshape(24, 32)
+                entry[9] = None
+                entry[10] = None
+        else:
+            mad_np = mads_t.float().cpu().numpy()
+            for row_i, k in enumerate(pending_idxs):
+                entry = self.buf[k]
+                entry[5] = bool(mad_np[row_i, 0] > self.cut_thresh)
+                entry[9] = None
+                entry[10] = None
 
     def _same_scene_bounds(self, c, half):
+        self._resolve_pending_cpu()
         n = len(self.buf)
         lo = c
         lo_lim = max(0, c - half)
@@ -661,6 +716,7 @@ class AdaptiveVhsDeflicker:
     def _eval_flicker_window(self, c):
         import numpy as np
 
+        self._resolve_pending_cpu()
         lo, hi = self._same_scene_bounds(c, self.half_uv)
         n = hi - lo
         if n < self.min_fft_frames:
@@ -754,10 +810,10 @@ class AdaptiveVhsDeflicker:
             self._record_active(idx)
 
         # 1) Chroma 37-frame blur-edge-gated + flash-deadzone temporal median
-        u_w = torch.stack([self.buf[k][2][0, 0] for k in range(seg_lo, seg_hi)], dim=0).float()
-        v_w = torch.stack([self.buf[k][2][0, 1] for k in range(seg_lo, seg_hi)], dim=0).float()
-        g_w = torch.stack([self.buf[k][4] for k in range(seg_lo, seg_hi)], dim=0).float()
-        yb_w = torch.stack([self.buf[k][3] for k in range(seg_lo, seg_hi)], dim=0).float()
+        u_w = torch.stack([self.buf[k][2][0, 0] for k in range(seg_lo, seg_hi)], dim=0).to(self.pix_dtype)
+        v_w = torch.stack([self.buf[k][2][0, 1] for k in range(seg_lo, seg_hi)], dim=0).to(self.pix_dtype)
+        g_w = torch.stack([self.buf[k][4] for k in range(seg_lo, seg_hi)], dim=0).to(self.pix_dtype)
+        yb_w = torch.stack([self.buf[k][3] for k in range(seg_lo, seg_hi)], dim=0).to(self.pix_dtype)
 
         med_u = u_w.median(dim=0).values
         med_v = v_w.median(dim=0).values
@@ -798,7 +854,7 @@ class AdaptiveVhsDeflicker:
         dy_full = F.interpolate(
             dy_uv[None, None], size=(h_full, w_full), mode="bilinear", align_corners=False
         )[0, 0]
-        y_c_2d = y_c_t[0, 0].float()
+        y_c_2d = y_c_t[0, 0].to(self.pix_dtype)
         y_base = torch.clamp(y_c_2d + dy_full, 0.0, 255.0)
 
         # 2b) Flash-gated single-frame 3-tap horizontal PAL cross-luminance notch
@@ -830,8 +886,8 @@ class AdaptiveVhsDeflicker:
         if self.mode == "off":
             self.total_frames += 1
             return [(idx, y_t, uv_t, False)]
-        yb_2d, gb_2d, cut_from_prev, sm_y, sm_u, sm_v = self._compute_aux(y_t, uv_t)
-        self.buf.append((idx, y_t, uv_t, yb_2d, gb_2d, cut_from_prev, sm_y, sm_u, sm_v))
+        yb_2d, gb_2d, cut_mad_t, sm_packed_t = self._compute_aux(y_t, uv_t)
+        self.buf.append([idx, y_t, uv_t, yb_2d, gb_2d, None, None, None, None, cut_mad_t, sm_packed_t])
         if len(self.buf) < self.half_uv + 1:
             return []
         res = self._process_center(self._next_emit_pos)
@@ -880,7 +936,7 @@ def render_vob_group(
     upscale=None,
     ai_denoise=False,
     interp=False,
-    cq=17,
+    cq=22,
     bit10=True,
     sharpen=0.25,
     vhs_chroma_denoise=True,
@@ -987,6 +1043,7 @@ def render_vob_group(
                 detail_blend=0.55,
                 force_active=False,
                 allow_low_vram=True,
+                eval_stride=4,
             )
         except Exception as exc:
             print(f"FIGYELEM: FastDVDnet kihagyva ({exc}).")
@@ -1035,6 +1092,17 @@ def render_vob_group(
         f"cas={sh_eff:.2f} | {grain_tag} | https://github.com/hgabor47/vuzexr_cuda_render"
     )
 
+    if use_cuda:
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / float(1024 ** 3)
+        if out_w * out_h <= 2_500_000:
+            finish_batch_size = 4 if vram_gb >= 10.0 else 2
+        elif out_w * out_h <= 5_000_000:
+            finish_batch_size = 2 if vram_gb >= 10.0 else 1
+        else:
+            finish_batch_size = 1
+    else:
+        finish_batch_size = 1
+
     print(
         f"Pipeline (VOB/VHS): {f'bwdif 50/60p ({parity})' if is_interlaced else 'progressziv'} | "
         f"Deflicker={df_mode.upper()} | "
@@ -1043,7 +1111,7 @@ def render_vob_group(
         f"RIFE={'2x' if interpolator is not None else 'off'} | "
         f"Upscale={'SPAN 2x' if upscaler is not None else 'bicubic'} | "
         f"CAS={sh_eff:.2f} | Grain={grain_eff:.2f}" + (f" (seed={grain_seed_eff})" if grain_eff > 0.0 else "") +
-        f" | {'10-bit' if bit10 else '8-bit'} ({in_pix_fmt})"
+        f" | CQ={cq} | Batch={finish_batch_size} | {'10-bit' if bit10 else '8-bit'} ({in_pix_fmt})"
     )
 
     concat_in = _concat_spec(vob_paths)
@@ -1104,25 +1172,68 @@ def render_vob_group(
     uv_size = y_size // 4
     frame_bytes = y_size + 2 * uv_size
 
-    q_out = queue.Queue(maxsize=8)
+    out_y_elems = out_w * out_h
+    out_uv_elems = (out_w // 2) * (out_h // 2)
+    frame_out_elems = out_y_elems + 2 * out_uv_elems
+    n_out_slots = 4
+
     stop_event = threading.Event()
     err_box = []
 
-    def _writer():
-        try:
-            while True:
-                item = q_out.get()
-                if item is None:
-                    break
-                enc.stdin.write(item)
-        except Exception as exc:
-            err_box.append(str(exc))
-            stop_event.set()
-        finally:
+    if use_cuda:
+        slot_dtype = torch.uint16 if in_pix_fmt in ("p010le", "yuv420p10le") else torch.uint8
+        h_in_slots = [torch.empty(frame_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+        h_in_mvs = [memoryview(t.numpy()) for t in h_in_slots]
+        in_events = [None, None]
+        in_slot_idx = 0
+
+        h_out_slots = [
+            torch.empty((finish_batch_size, frame_out_elems), dtype=slot_dtype, pin_memory=True)
+            for _ in range(n_out_slots)
+        ]
+        h_out_nps = [t.numpy() for t in h_out_slots]
+        q_free = queue.Queue(maxsize=n_out_slots)
+        for _si in range(n_out_slots):
+            q_free.put(_si)
+        q_out = queue.Queue(maxsize=n_out_slots)
+
+        def _writer():
             try:
-                enc.stdin.close()
-            except OSError:
-                pass
+                while True:
+                    item = q_out.get()
+                    if item is None:
+                        break
+                    slot_i, n_b, ev = item
+                    ev.synchronize()
+                    enc.stdin.write(memoryview(h_out_nps[slot_i][:n_b]).cast("B"))
+                    q_free.put(slot_i)
+            except Exception as exc:
+                err_box.append(str(exc))
+                stop_event.set()
+            finally:
+                try:
+                    enc.stdin.close()
+                except OSError:
+                    pass
+    else:
+        q_free = None
+        q_out = queue.Queue(maxsize=8)
+
+        def _writer():
+            try:
+                while True:
+                    item = q_out.get()
+                    if item is None:
+                        break
+                    enc.stdin.write(item)
+            except Exception as exc:
+                err_box.append(str(exc))
+                stop_event.set()
+            finally:
+                try:
+                    enc.stdin.close()
+                except OSError:
+                    pass
 
     t_write = threading.Thread(target=_writer, daemon=True)
     t_write.start()
@@ -1135,55 +1246,87 @@ def render_vob_group(
     valid_uv_in = torch.ones((1, 1, src_h // 2, src_w // 2), device=device, dtype=torch.bool)
     valid_y_out = torch.ones((1, 1, out_h, out_w), device=device, dtype=torch.bool)
     prog_total = int(progress_total_override) if (progress_total_override and int(progress_total_override) > 0) else est_in_frames
+    pending_y = []
+    pending_uv = []
 
-    def _pack_and_write(yb, uvb):
+    def _pack_batch_and_write(yb, uvb):
         nonlocal out_frames
         if stop_event.is_set():
             return False
-        s_y = yb[0, 0]
-        s_u = uvb[0, 0]
-        s_v = uvb[0, 1]
+        bsz = int(yb.shape[0])
         if in_pix_fmt == "p010le":
-            y10 = (torch.round(s_y.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6)
-            u10 = (torch.round(s_u.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6)
-            v10 = (torch.round(s_v.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6)
+            y10 = torch.round(yb[:, 0].clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) * 64
+            u10 = torch.round(uvb[:, 0].clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) * 64
+            v10 = torch.round(uvb[:, 1].clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) * 64
             if use_cuda:
                 y10, u10, v10 = y10.to(torch.uint16), u10.to(torch.uint16), v10.to(torch.uint16)
-            uv10 = torch.stack((u10, v10), dim=-1)
-            raw_bytes = torch.cat((y10.reshape(-1), uv10.reshape(-1))).cpu().numpy().astype(np.uint16, copy=False).tobytes()
+            uv10 = torch.stack((u10, v10), dim=-1).reshape(bsz, -1)
+            packed = torch.cat((y10.reshape(bsz, -1), uv10), dim=1)
         elif in_pix_fmt == "yuv420p10le":
-            y10 = torch.round(s_y.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
-            u10 = torch.round(s_u.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
-            v10 = torch.round(s_v.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
+            y10 = torch.round(yb[:, 0].clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
+            u10 = torch.round(uvb[:, 0].clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
+            v10 = torch.round(uvb[:, 1].clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32)
             if use_cuda:
                 y10, u10, v10 = y10.to(torch.uint16), u10.to(torch.uint16), v10.to(torch.uint16)
-            raw_bytes = torch.cat((y10.reshape(-1), u10.reshape(-1), v10.reshape(-1))).cpu().numpy().astype(np.uint16, copy=False).tobytes()
+            packed = torch.cat((y10.reshape(bsz, -1), u10.reshape(bsz, -1), v10.reshape(bsz, -1)), dim=1)
         else:
-            y8 = s_y.clamp(0.0, 255.0).to(torch.uint8)
-            u8 = s_u.clamp(0.0, 255.0).to(torch.uint8)
-            v8 = s_v.clamp(0.0, 255.0).to(torch.uint8)
-            raw_bytes = torch.cat((y8.reshape(-1), u8.reshape(-1), v8.reshape(-1))).cpu().numpy().tobytes()
+            y8 = yb[:, 0].clamp(0.0, 255.0).to(torch.uint8)
+            u8 = uvb[:, 0].clamp(0.0, 255.0).to(torch.uint8)
+            v8 = uvb[:, 1].clamp(0.0, 255.0).to(torch.uint8)
+            packed = torch.cat((y8.reshape(bsz, -1), u8.reshape(bsz, -1), v8.reshape(bsz, -1)), dim=1)
 
+        if use_cuda:
+            slot_i = None
+            while not stop_event.is_set():
+                try:
+                    slot_i = q_free.get(timeout=0.5)
+                    break
+                except queue.Empty:
+                    continue
+            if slot_i is None:
+                return False
+            h_out_slots[slot_i][:bsz].copy_(packed, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record()
+            while not stop_event.is_set():
+                try:
+                    q_out.put((slot_i, bsz, ev), timeout=0.5)
+                    out_frames += bsz
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        if in_pix_fmt in ("p010le", "yuv420p10le"):
+            raw_bytes = packed.cpu().numpy().astype(np.uint16, copy=False).tobytes()
+        else:
+            raw_bytes = packed.cpu().numpy().tobytes()
         while not stop_event.is_set():
             try:
                 q_out.put(raw_bytes, timeout=0.5)
-                out_frames += 1
+                out_frames += bsz
                 return True
             except queue.Full:
                 continue
         return False
 
-    def _finish_frame(ry, ruv):
-        # Upscale (SPAN 2x) or DAR resize, converting SD BT.601 -> HD BT.709
+    def _flush_finish_batch():
+        if not pending_y:
+            return True
+        by = pending_y[0] if len(pending_y) == 1 else torch.cat(pending_y, dim=0)
+        buv = pending_uv[0] if len(pending_uv) == 1 else torch.cat(pending_uv, dim=0)
+        pending_y.clear()
+        pending_uv.clear()
+
         if upscaler is not None:
-            oy, ouv = upscaler.upscale_yuv(ry, ruv, out_wh=(out_w, out_h), src_bt601=is_sd)
+            oy, ouv = upscaler.upscale_yuv(by, buv, out_wh=(out_w, out_h), src_bt601=is_sd)
         elif is_sd:
-            oy, ouv = _bt601_to_bt709_resize(ry, ruv, out_w, out_h, is_mps=is_mps)
+            oy, ouv = _bt601_to_bt709_resize(by, buv, out_w, out_h, is_mps=is_mps)
         else:
             import torch.nn.functional as F
             rmode = "bilinear" if is_mps else "bicubic"
-            oy = F.interpolate(ry.float(), size=(out_h, out_w), mode=rmode, align_corners=False).clamp(0.0, 255.0).to(pix_dtype)
-            ouv = F.interpolate(ruv.float(), size=(out_h // 2, out_w // 2), mode="bilinear", align_corners=False).clamp(0.0, 255.0).to(pix_dtype)
+            oy = F.interpolate(by.to(pix_dtype), size=(out_h, out_w), mode=rmode, align_corners=False).clamp(0.0, 255.0)
+            ouv = F.interpolate(buv.to(pix_dtype), size=(out_h // 2, out_w // 2), mode="bilinear", align_corners=False).clamp(0.0, 255.0)
 
         if sh_eff > 0.0:
             oy = cas_sharpen_luma(oy.to(pix_dtype), valid_y_out, sh_eff)
@@ -1191,7 +1334,14 @@ def render_vob_group(
             oy = _add_film_grain_luma(
                 oy, grain_eff, grain_kernel, grain_pix_idx, grain_frame_offset + out_frames, grain_seed_eff
             )
-        return _pack_and_write(oy, ouv)
+        return _pack_batch_and_write(oy, ouv)
+
+    def _finish_frame(ry, ruv):
+        pending_y.append(ry)
+        pending_uv.append(ruv)
+        if len(pending_y) >= finish_batch_size:
+            return _flush_finish_batch()
+        return True
 
     def _emit_with_optional_rife(r_idx, ry, ruv):
         if r_idx < start_frame:
@@ -1212,15 +1362,16 @@ def render_vob_group(
 
     def _process_restored_frame(f_idx, f_y, f_uv):
         nonlocal prev_y_ref, prev_uv_ema
-        # 1) VHS chroma denoise (bilateral UV + motion-gated temporal UV smoothing)
+        # 1) VHS chroma denoise (bilateral UV + pure-GPU motion-gated temporal UV smoothing)
         if vhs_chroma_denoise:
             f_uv = bilateral_denoise(f_uv, valid_uv_in, 0.45, is_chroma=True)
+            fy_p = f_y.to(pix_dtype)
             if prev_y_ref is not None and prev_uv_ema is not None:
-                mad = float((f_y.float() - prev_y_ref).abs().mean().item())
-                if mad < 18.0:
-                    f_uv = (0.72 * f_uv.float() + 0.28 * prev_uv_ema).to(pix_dtype)
-            prev_y_ref = f_y.float()
-            prev_uv_ema = f_uv.float()
+                fuv_p = f_uv.to(pix_dtype)
+                mad_t = (fy_p - prev_y_ref).abs().mean()
+                f_uv = torch.where(mad_t < 18.0, 0.72 * fuv_p + 0.28 * prev_uv_ema, fuv_p)
+            prev_y_ref = fy_p
+            prev_uv_ema = f_uv.to(pix_dtype)
 
         # 2) Optional gentle FastDVDnet at native SD resolution BEFORE upscale
         if ai_denoiser is None:
@@ -1242,23 +1393,38 @@ def render_vob_group(
                 if start_frame > 0 and max_base_frames is not None and in_idx >= max_base_frames:
                     normal_eof = True
                     break
-                raw = dec.stdout.read(frame_bytes)
-                if not raw or len(raw) < frame_bytes:
-                    normal_eof = True
-                    break
-
-                arr = np.frombuffer(raw, dtype=np.uint8)
-                y_np = arr[:y_size].reshape((1, 1, src_h, src_w))
-                u_np = arr[y_size:y_size + uv_size].reshape((1, 1, src_h // 2, src_w // 2))
-                v_np = arr[y_size + uv_size:].reshape((1, 1, src_h // 2, src_w // 2))
-                cur_y = torch.from_numpy(y_np.copy()).to(device).to(pix_dtype)
-                cur_uv = torch.cat(
-                    (
-                        torch.from_numpy(u_np.copy()).to(device).to(pix_dtype),
-                        torch.from_numpy(v_np.copy()).to(device).to(pix_dtype),
-                    ),
-                    dim=1,
-                )
+                if use_cuda:
+                    s_in = in_slot_idx
+                    if in_events[s_in] is not None:
+                        in_events[s_in].synchronize()
+                    n_read = _read_exact_into(dec.stdout, h_in_mvs[s_in])
+                    if n_read < frame_bytes:
+                        normal_eof = True
+                        break
+                    g_raw = h_in_slots[s_in].to(device, non_blocking=True)
+                    ev_in = torch.cuda.Event()
+                    ev_in.record()
+                    in_events[s_in] = ev_in
+                    in_slot_idx = s_in ^ 1
+                    cur_y = g_raw[:y_size].view(1, 1, src_h, src_w).to(pix_dtype)
+                    cur_uv = g_raw[y_size:].view(1, 2, src_h // 2, src_w // 2).to(pix_dtype)
+                else:
+                    raw = dec.stdout.read(frame_bytes)
+                    if not raw or len(raw) < frame_bytes:
+                        normal_eof = True
+                        break
+                    arr = np.frombuffer(raw, dtype=np.uint8)
+                    y_np = arr[:y_size].reshape((1, 1, src_h, src_w))
+                    u_np = arr[y_size:y_size + uv_size].reshape((1, 1, src_h // 2, src_w // 2))
+                    v_np = arr[y_size + uv_size:].reshape((1, 1, src_h // 2, src_w // 2))
+                    cur_y = torch.from_numpy(y_np.copy()).to(device).to(pix_dtype)
+                    cur_uv = torch.cat(
+                        (
+                            torch.from_numpy(u_np.copy()).to(device).to(pix_dtype),
+                            torch.from_numpy(v_np.copy()).to(device).to(pix_dtype),
+                        ),
+                        dim=1,
+                    )
 
                 if deflicker is None:
                     if not _process_restored_frame(in_idx, cur_y, cur_uv):
@@ -1337,8 +1503,11 @@ def render_vob_group(
                             )
                 if interpolator is not None and in_idx > start_frame and interpolator.prev_y is not None:
                     _finish_frame(interpolator.prev_y, interpolator.prev_uv)
+                _flush_finish_batch()
 
             keep_partial_cancel = bool(cancelled and not video_only_h265 and out_frames >= 500)
+            if keep_partial_cancel and not stop_event.is_set():
+                _flush_finish_batch()
             if cancelled and not keep_partial_cancel:
                 stop_event.set()
             while not stop_event.is_set():
@@ -1589,14 +1758,16 @@ def inspect_vob_output(vob_paths, out_path, upscale=None, interp=False, max_seco
     cur_size = file_size
     if state == "incomplete_valid" and out_dur > 1.0 and src_dur > out_dur:
         bps = float(cur_size) / max(out_dur, 0.1)
-        est_total_bytes = int(bps * src_dur)
+        part2_bps = min(bps, 1_100_000.0 if out_h >= 900 else 450_000.0)
+        est_part2_bytes = int(part2_bps * max(0.0, src_dur - out_dur))
+        est_total_bytes = cur_size + est_part2_bytes
     elif state == "incomplete_unfinalized" and src_dur > 0:
-        # Typical 1080p50 NVENC CQ17 ~1.5-2.0 MB/s (or 720x576 ~0.5 MB/s)
-        fallback_bps = 1_850_000.0 if out_h >= 900 else 650_000.0
+        # Typical 1080p50 NVENC CQ22 ~0.8-1.0 MB/s (or 720x576 ~0.4 MB/s)
+        fallback_bps = 950_000.0 if out_h >= 900 else 400_000.0
         est_done_dur = min(src_dur * 0.95, float(cur_size) / fallback_bps)
         est_total_bytes = max(cur_size, int(src_dur * fallback_bps)) if est_done_dur < 30.0 else int(cur_size * (src_dur / max(est_done_dur, 1.0)))
     elif state == "incomplete_part1_ready" and src_dur > 0:
-        fallback_bps = 1_800_000.0 if out_h >= 900 else 600_000.0
+        fallback_bps = 950_000.0 if out_h >= 900 else 400_000.0
         est_done_dur = min(src_dur * 0.95, float(cur_size) / fallback_bps)
         est_total_bytes = max(cur_size, int(src_dur * fallback_bps)) if est_done_dur < 30.0 else int(cur_size * (src_dur / max(est_done_dur, 1.0)))
     else:
@@ -1659,7 +1830,7 @@ def _iter_annexb_nals(data):
         yield sc_start, pl_start, end
 
 
-def _generate_hevc_param_sets(out_w, out_h, out_fps_str, use_cuda, bit10=True, cq=17):
+def _generate_hevc_param_sets(out_w, out_h, out_fps_str, use_cuda, bit10=True, cq=22):
     """Generate matching Annex-B VPS+SPS+PPS headers via a 5-frame black dummy encode."""
     _in_pf, out_pix_fmt, v_enc_args = _build_vob_encoder_config(
         use_cuda, bit10=bit10, cq=cq, raw_hevc=True
@@ -1894,7 +2065,7 @@ def _extract_unfinalized_hvcc_fallback(mp4_path, mdat_data_offset, part1_path, h
     return idr_checkpoints, frames, out_pos
 
 
-def extract_vob_part1_h265(insp, bit10=True, cq=17, cancel_event=None):
+def extract_vob_part1_h265(insp, bit10=True, cq=22, cancel_event=None):
     """
     Losslessly extract Part 1 Annex-B H.265 into insp['part1_path'], truncate to the last
     verified closed IDR GOP, and return (n_part1, last_gray_270x360, prev_gray_270x360).
@@ -2760,7 +2931,7 @@ def continue_vob_group(
     upscale=None,
     ai_denoise=False,
     interp=False,
-    cq=17,
+    cq=22,
     bit10=True,
     sharpen=0.25,
     vhs_chroma_denoise=True,
@@ -2910,7 +3081,7 @@ def continue_vob_group(
     }
 
 
-def remove_deterministic_grain_mp4(in_mp4, out_mp4, cq=17, bit10=True, cancel_event=None):
+def remove_deterministic_grain_mp4(in_mp4, out_mp4, cq=22, bit10=True, cancel_event=None):
     """
     Reverse deterministic `grain=v1:seed=<S>:s=<STR>` baked into an MP4 file using
     per-frame high-pass least-squares correlation (`beta = <hp_y, hp_m> / <hp_m, hp_m>`),
@@ -2946,11 +3117,12 @@ def remove_deterministic_grain_mp4(in_mp4, out_mp4, cq=17, bit10=True, cancel_ev
     device = _select_device()
     use_cuda = (device.type == "cuda")
     if use_cuda:
+        gpu_idx = device.index if (device.type == "cuda" and device.index is not None) else 0
         in_pix_fmt = "p010le" if bit10 else "yuv420p"
         out_pix_fmt = in_pix_fmt
         prof = ["-profile:v", "main10"] if bit10 else []
         v_enc_args = [
-            "-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq",
+            "-c:v", "hevc_nvenc", "-gpu", str(gpu_idx), "-preset", "p6", "-tune", "hq",
         ] + prof + [
             "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
             "-multipass", "qres", "-spatial-aq", "1", "-aq-strength", "8",

@@ -579,10 +579,75 @@ def _has_nvenc_fast():
     return _HAS_NVENC_CACHE
 
 
+def list_cuda_gpus_fast():
+    """
+    Enumerate NVIDIA CUDA GPUs in exact CUDA driver / PyTorch / FFmpeg `-gpu` order
+    without importing PyTorch or initializing a CUDA context.
+    Always returns [] on macOS or if CUDA driver is unavailable.
+    """
+    if sys.platform == "darwin":
+        return []
+    import ctypes
+
+    try:
+        if sys.platform == "win32":
+            cuda = ctypes.WinDLL("nvcuda.dll")
+        elif sys.platform.startswith("linux"):
+            cuda = ctypes.CDLL("libcuda.so.1")
+        else:
+            return []
+        if cuda.cuInit(0) != 0:
+            return []
+        cnt = ctypes.c_int(0)
+        if cuda.cuDeviceGetCount(ctypes.byref(cnt)) != 0 or cnt.value <= 0:
+            return []
+        total_mem_fn = getattr(cuda, "cuDeviceTotalMem_v2", None) or getattr(cuda, "cuDeviceTotalMem", None)
+        gpus = []
+        for i in range(cnt.value):
+            dev = ctypes.c_int(0)
+            if cuda.cuDeviceGet(ctypes.byref(dev), i) != 0:
+                continue
+            buf = ctypes.create_string_buffer(256)
+            if cuda.cuDeviceGetName(buf, 256, dev) == 0:
+                full_name = buf.value.decode("utf-8", errors="replace").strip()
+            else:
+                full_name = f"CUDA GPU {i}"
+            vram_gb = 0.0
+            if total_mem_fn is not None:
+                mem = ctypes.c_size_t(0)
+                if total_mem_fn(ctypes.byref(mem), dev) == 0:
+                    vram_gb = float(mem.value) / float(1024 ** 3)
+            short = full_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "").strip()
+            gpus.append({
+                "index": i,
+                "name": full_name,
+                "short_name": short,
+                "vram_gb": vram_gb,
+            })
+        return gpus
+    except Exception:
+        return []
+
+
+def get_selected_cuda_index():
+    try:
+        idx = int(os.environ.get("VUZE_GPU_INDEX", "0"))
+    except ValueError:
+        idx = 0
+    return max(0, idx)
+
+
+def set_selected_cuda_index(idx):
+    val = max(0, int(idx))
+    os.environ["VUZE_GPU_INDEX"] = str(val)
+    return val
+
+
 def _build_universal_hevc_args(use_cuda, cq=19):
     if use_cuda:
+        gpu_idx = get_selected_cuda_index()
         return [
-            "-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq",
+            "-c:v", "hevc_nvenc", "-gpu", str(gpu_idx), "-preset", "p6", "-tune", "hq",
             "-profile:v", "main",
             "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
             "-multipass", "qres", "-spatial-aq", "1", "-aq-strength", "8",
@@ -783,6 +848,7 @@ def render_video_universal(
                 detail_blend=0.55,
                 force_active=False,
                 allow_low_vram=True,
+                eval_stride=4,
             )
         except Exception as exc:
             print(f"FIGYELEM: FastDVDnet kihagyva ({exc}).")
@@ -830,25 +896,87 @@ def render_video_universal(
     uv_size = y_size // 4
     frame_bytes = y_size + 2 * uv_size
 
-    q_out = queue.Queue(maxsize=8)
+    out_y_elems = out_w * out_h
+    out_uv_elems = (out_w // 2) * (out_h // 2)
+    frame_out_elems = out_y_elems + 2 * out_uv_elems
+    if use_cuda:
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / float(1024 ** 3)
+        if out_w * out_h <= 2_200_000:
+            finish_batch_size = 4 if vram_gb >= 10.0 else 2
+        elif out_w * out_h <= 4_500_000:
+            finish_batch_size = 2 if vram_gb >= 10.0 else 1
+        else:
+            finish_batch_size = 1
+    else:
+        finish_batch_size = 1
+    n_out_slots = 4
+
     stop_event = threading.Event()
     err_box = []
 
-    def _writer():
-        try:
-            while True:
-                item = q_out.get()
-                if item is None:
-                    break
-                enc.stdin.write(item)
-        except Exception as exc:
-            err_box.append(str(exc))
-            stop_event.set()
-        finally:
+    def _read_exact_into(stream, mv):
+        got = 0
+        total = len(mv)
+        while got < total:
+            n = stream.readinto(mv[got:])
+            if not n:
+                return got
+            got += n
+        return got
+
+    if use_cuda:
+        h_in_slots = [torch.empty(frame_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+        h_in_mvs = [memoryview(t.numpy()) for t in h_in_slots]
+        in_events = [None, None]
+        in_slot_idx = 0
+
+        h_out_slots = [
+            torch.empty((finish_batch_size, frame_out_elems), dtype=torch.uint8, pin_memory=True)
+            for _ in range(n_out_slots)
+        ]
+        h_out_nps = [t.numpy() for t in h_out_slots]
+        q_free = queue.Queue(maxsize=n_out_slots)
+        for _si in range(n_out_slots):
+            q_free.put(_si)
+        q_out = queue.Queue(maxsize=n_out_slots)
+
+        def _writer():
             try:
-                enc.stdin.close()
-            except OSError:
-                pass
+                while True:
+                    item = q_out.get()
+                    if item is None:
+                        break
+                    slot_i, n_b, ev = item
+                    ev.synchronize()
+                    enc.stdin.write(memoryview(h_out_nps[slot_i][:n_b]).cast("B"))
+                    q_free.put(slot_i)
+            except Exception as exc:
+                err_box.append(str(exc))
+                stop_event.set()
+            finally:
+                try:
+                    enc.stdin.close()
+                except OSError:
+                    pass
+    else:
+        q_free = None
+        q_out = queue.Queue(maxsize=8)
+
+        def _writer():
+            try:
+                while True:
+                    item = q_out.get()
+                    if item is None:
+                        break
+                    enc.stdin.write(item)
+            except Exception as exc:
+                err_box.append(str(exc))
+                stop_event.set()
+            finally:
+                try:
+                    enc.stdin.close()
+                except OSError:
+                    pass
 
     t_write = threading.Thread(target=_writer, daemon=True)
     t_write.start()
@@ -859,37 +987,75 @@ def render_video_universal(
     valid_uv_in = torch.ones((1, 1, base_h // 2, base_w // 2), device=device, dtype=torch.bool)
     valid_y_out = torch.ones((1, 1, out_h, out_w), device=device, dtype=torch.bool)
     sh_eff = 0.25 if upscaler is not None else 0.0
+    pending_y = []
+    pending_uv = []
 
-    def _pack_and_write(yb, uvb):
+    def _pack_batch_and_write(yb, uvb):
         nonlocal out_frames
         if stop_event.is_set():
             return False
-        y8 = yb[0, 0].clamp(0.0, 255.0).to(torch.uint8)
-        u8 = uvb[0, 0].clamp(0.0, 255.0).to(torch.uint8)
-        v8 = uvb[0, 1].clamp(0.0, 255.0).to(torch.uint8)
-        raw_bytes = torch.cat((y8.reshape(-1), u8.reshape(-1), v8.reshape(-1))).cpu().numpy().tobytes()
+        bsz = int(yb.shape[0])
+        y8 = yb[:, 0].clamp(0.0, 255.0).to(torch.uint8)
+        u8 = uvb[:, 0].clamp(0.0, 255.0).to(torch.uint8)
+        v8 = uvb[:, 1].clamp(0.0, 255.0).to(torch.uint8)
+        packed = torch.cat((y8.reshape(bsz, -1), u8.reshape(bsz, -1), v8.reshape(bsz, -1)), dim=1)
+        if use_cuda:
+            slot_i = None
+            while not stop_event.is_set():
+                try:
+                    slot_i = q_free.get(timeout=0.5)
+                    break
+                except queue.Empty:
+                    continue
+            if slot_i is None:
+                return False
+            h_out_slots[slot_i][:bsz].copy_(packed, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record()
+            while not stop_event.is_set():
+                try:
+                    q_out.put((slot_i, bsz, ev), timeout=0.5)
+                    out_frames += bsz
+                    return True
+                except queue.Full:
+                    continue
+            return False
+        raw_bytes = packed.cpu().numpy().tobytes()
         while not stop_event.is_set():
             try:
                 q_out.put(raw_bytes, timeout=0.5)
-                out_frames += 1
+                out_frames += bsz
                 return True
             except queue.Full:
                 continue
         return False
 
-    def _finish_frame(ry, ruv):
+    def _flush_finish_batch():
+        if not pending_y:
+            return True
+        by = pending_y[0] if len(pending_y) == 1 else torch.cat(pending_y, dim=0)
+        buv = pending_uv[0] if len(pending_uv) == 1 else torch.cat(pending_uv, dim=0)
+        pending_y.clear()
+        pending_uv.clear()
         if upscaler is not None:
             # Input is already BT.709 TV-range from _build_norm_vf
-            oy, ouv = upscaler.upscale_yuv(ry, ruv, out_wh=(out_w, out_h), src_bt601=False)
-        elif ry.shape[3] != out_w or ry.shape[2] != out_h:
+            oy, ouv = upscaler.upscale_yuv(by, buv, out_wh=(out_w, out_h), src_bt601=False)
+        elif by.shape[3] != out_w or by.shape[2] != out_h:
             rmode = "bilinear" if is_mps else "bicubic"
-            oy = F.interpolate(ry.float(), size=(out_h, out_w), mode=rmode, align_corners=False).clamp(0.0, 255.0).to(pix_dtype)
-            ouv = F.interpolate(ruv.float(), size=(out_h // 2, out_w // 2), mode="bilinear", align_corners=False).clamp(0.0, 255.0).to(pix_dtype)
+            oy = F.interpolate(by.to(pix_dtype), size=(out_h, out_w), mode=rmode, align_corners=False).clamp(0.0, 255.0)
+            ouv = F.interpolate(buv.to(pix_dtype), size=(out_h // 2, out_w // 2), mode="bilinear", align_corners=False).clamp(0.0, 255.0)
         else:
-            oy, ouv = ry, ruv
+            oy, ouv = by, buv
         if sh_eff > 0.0:
             oy = cas_sharpen_luma(oy.to(pix_dtype), valid_y_out, sh_eff)
-        return _pack_and_write(oy, ouv)
+        return _pack_batch_and_write(oy, ouv)
+
+    def _finish_frame(ry, ruv):
+        pending_y.append(ry)
+        pending_uv.append(ruv)
+        if len(pending_y) >= finish_batch_size:
+            return _flush_finish_batch()
+        return True
 
     def _emit_with_optional_rife(r_idx, ry, ruv):
         if interpolator is None:
@@ -907,22 +1073,38 @@ def render_video_universal(
                 if cancel_event is not None and cancel_event.is_set():
                     stop_event.set()
                     break
-                raw = dec.stdout.read(frame_bytes)
-                if not raw or len(raw) < frame_bytes:
-                    normal_eof = True
-                    break
-                arr = np.frombuffer(raw, dtype=np.uint8)
-                y_np = arr[:y_size].reshape((1, 1, base_h, base_w))
-                u_np = arr[y_size : y_size + uv_size].reshape((1, 1, base_h // 2, base_w // 2))
-                v_np = arr[y_size + uv_size :].reshape((1, 1, base_h // 2, base_w // 2))
-                cur_y = torch.from_numpy(y_np.copy()).to(device).to(pix_dtype)
-                cur_uv = torch.cat(
-                    (
-                        torch.from_numpy(u_np.copy()).to(device).to(pix_dtype),
-                        torch.from_numpy(v_np.copy()).to(device).to(pix_dtype),
-                    ),
-                    dim=1,
-                )
+                if use_cuda:
+                    s_in = in_slot_idx
+                    if in_events[s_in] is not None:
+                        in_events[s_in].synchronize()
+                    n_read = _read_exact_into(dec.stdout, h_in_mvs[s_in])
+                    if n_read < frame_bytes:
+                        normal_eof = True
+                        break
+                    g_raw = h_in_slots[s_in].to(device, non_blocking=True)
+                    ev_in = torch.cuda.Event()
+                    ev_in.record()
+                    in_events[s_in] = ev_in
+                    in_slot_idx = s_in ^ 1
+                    cur_y = g_raw[:y_size].view(1, 1, base_h, base_w).to(pix_dtype)
+                    cur_uv = g_raw[y_size:].view(1, 2, base_h // 2, base_w // 2).to(pix_dtype)
+                else:
+                    raw = dec.stdout.read(frame_bytes)
+                    if not raw or len(raw) < frame_bytes:
+                        normal_eof = True
+                        break
+                    arr = np.frombuffer(raw, dtype=np.uint8)
+                    y_np = arr[:y_size].reshape((1, 1, base_h, base_w))
+                    u_np = arr[y_size : y_size + uv_size].reshape((1, 1, base_h // 2, base_w // 2))
+                    v_np = arr[y_size + uv_size :].reshape((1, 1, base_h // 2, base_w // 2))
+                    cur_y = torch.from_numpy(y_np.copy()).to(device).to(pix_dtype)
+                    cur_uv = torch.cat(
+                        (
+                            torch.from_numpy(u_np.copy()).to(device).to(pix_dtype),
+                            torch.from_numpy(v_np.copy()).to(device).to(pix_dtype),
+                        ),
+                        dim=1,
+                    )
                 if ai_denoiser is None:
                     if not _emit_with_optional_rife(in_idx, cur_y, cur_uv):
                         break
@@ -968,6 +1150,7 @@ def render_video_universal(
                         )
                 if interpolator is not None and in_idx > 0 and interpolator.prev_y is not None:
                     _finish_frame(interpolator.prev_y, interpolator.prev_uv)
+                _flush_finish_batch()
 
             while not stop_event.is_set():
                 try:

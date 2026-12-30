@@ -19,7 +19,18 @@ import torch.nn.functional as F
 
 def _select_device():
     if torch.cuda.is_available():
-        return torch.device("cuda")
+        try:
+            idx = int(os.environ.get("VUZE_GPU_INDEX", "0"))
+        except ValueError:
+            idx = 0
+        cnt = torch.cuda.device_count()
+        if not (0 <= idx < cnt):
+            idx = 0
+        try:
+            torch.cuda.set_device(idx)
+        except Exception:
+            idx = 0
+        return torch.device(f"cuda:{idx}")
     if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")

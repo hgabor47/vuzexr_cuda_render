@@ -71,6 +71,20 @@ def check_fastdvdnet_vram():
             return False, 0.0, f"Could not query macOS unified memory: {exc}"
 
     try:
+        from vuze_video import list_cuda_gpus_fast, get_selected_cuda_index
+
+        gpus = list_cuda_gpus_fast()
+        if gpus:
+            sel_idx = get_selected_cuda_index()
+            sel = next((g for g in gpus if g["index"] == sel_idx), gpus[0])
+            gb = float(sel["vram_gb"])
+            if gb >= MIN_VRAM_GB:
+                return True, gb, f"NVIDIA CUDA #{sel['index']} ({sel['short_name']}): {gb:.1f} GB"
+            return False, gb, f"FastDVDnet (no tiling) requires >= 10 GB GPU VRAM (selected #{sel['index']} {sel['short_name']}: {gb:.1f} GB)."
+    except Exception:
+        pass
+
+    try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
             stderr=subprocess.DEVNULL,
@@ -286,6 +300,7 @@ class AdaptiveFastDVDnet:
         detail_blend=DETAIL_BLEND,
         force_active=False,
         allow_low_vram=False,
+        eval_stride=1,
     ):
         import torch
 
@@ -303,6 +318,10 @@ class AdaptiveFastDVDnet:
         self.max_sigma = float(max_sigma)
         self.detail_blend = max(0.0, min(1.0, float(detail_blend)))
         self.force_active = bool(force_active)
+        self._eval_stride = max(1, int(eval_stride))
+        self._eval_counter = 0
+        self._last_p25 = None
+        self._last_fn = None
 
         if self.use_cuda:
             if not allow_low_vram:
@@ -356,41 +375,7 @@ class AdaptiveFastDVDnet:
         self.active_frames = 0
         self.cut_count = 0
 
-    def _analyze_frame(self, y_batch, iso_val):
-        """
-        Lamp-proof per-frame noise/scene analyzer.
-        Uses P25(Y) and FlatNoise strictly inside dark/midtone pixels (15 <= Y <= 165)
-        so bright lamps/spotlights cannot trigger a false 'bright daylight' skip.
-        """
-        import torch
-        import torch.nn.functional as F
-
-        # Subsample without box-averaging so true per-pixel noise amplitude is preserved
-        y_s = y_batch[:, :, ::4, ::4].float()
-        p25 = float(torch.quantile(y_s.reshape(-1), 0.25).item())
-
-        # Compute gradient & Laplacian for FlatNoise on dark/midtone pixels (exclude blown-out lamps > 165)
-        gx = torch.abs(y_s[:, :, :, 1:] - y_s[:, :, :, :-1])
-        gy = torch.abs(y_s[:, :, 1:, :] - y_s[:, :, :-1, :])
-        grad = F.pad(gx, (0, 1, 0, 0)) + F.pad(gy, (0, 0, 0, 1))
-        lap = torch.abs(
-            -4.0 * y_s
-            + F.pad(y_s[:, :, :, :-1], (1, 0, 0, 0), mode="replicate")
-            + F.pad(y_s[:, :, :, 1:], (0, 1, 0, 0), mode="replicate")
-            + F.pad(y_s[:, :, :-1, :], (0, 0, 1, 0), mode="replicate")
-            + F.pad(y_s[:, :, 1:, :], (0, 0, 0, 1), mode="replicate")
-        ) * 0.25
-
-        mid_mask = (y_s >= 15.0) & (y_s <= 165.0)
-        if int(mid_mask.sum().item()) >= 64:
-            g_mid = grad[mid_mask]
-            l_mid = lap[mid_mask]
-            q40 = torch.quantile(g_mid, 0.40)
-            flat = l_mid[g_mid <= q40]
-            fn = float(flat.mean().item()) if flat.numel() > 0 else 0.0
-        else:
-            fn = 0.0
-
+    def _update_hysteresis(self, p25, fn, iso_val):
         iso_f = float(iso_val) if (iso_val is not None and iso_val > 0) else None
         s_iso = max(0.0, min(1.0, (iso_f - 320.0) / 1400.0)) if iso_f is not None else 0.0
         s_vis = max(0.0, min(1.0, (115.0 - p25) / 70.0)) * max(0.0, min(1.0, (fn - 2.2) / 6.0))
@@ -419,27 +404,70 @@ class AdaptiveFastDVDnet:
             self._alpha = max(0.0, self._alpha - 1.0 / self.fade_frames)
 
         sigma_eff = float(self._sigma_ema) if (self._sigma_ema is not None and self._alpha > 1e-4) else 0.0
-        return y_s, self._active, sigma_eff, float(self._alpha), p25, fn
+        return self._active, sigma_eff, float(self._alpha)
+
+    def _analyze_frame(self, y_batch, iso_val, y_s=None):
+        """
+        Lamp-proof per-frame noise/scene analyzer.
+        Uses P25(Y) and FlatNoise strictly inside dark/midtone pixels (15 <= Y <= 165)
+        so bright lamps/spotlights cannot trigger a false 'bright daylight' skip.
+        """
+        import torch
+        import torch.nn.functional as F
+
+        # Subsample without box-averaging so true per-pixel noise amplitude is preserved
+        if y_s is None:
+            y_s = y_batch[:, :, ::4, ::4].to(self.net_dtype)
+        # Cast to FP32 strictly for torch.quantile (unsupported in FP16)
+        y_sf = y_s.float()
+        p25 = float(torch.quantile(y_sf.reshape(-1), 0.25).item())
+
+        # Compute gradient & Laplacian for FlatNoise on dark/midtone pixels (exclude blown-out lamps > 165)
+        gx = torch.abs(y_sf[:, :, :, 1:] - y_sf[:, :, :, :-1])
+        gy = torch.abs(y_sf[:, :, 1:, :] - y_sf[:, :, :-1, :])
+        grad = F.pad(gx, (0, 1, 0, 0)) + F.pad(gy, (0, 0, 0, 1))
+        lap = torch.abs(
+            -4.0 * y_sf
+            + F.pad(y_sf[:, :, :, :-1], (1, 0, 0, 0), mode="replicate")
+            + F.pad(y_sf[:, :, :, 1:], (0, 1, 0, 0), mode="replicate")
+            + F.pad(y_sf[:, :, :-1, :], (0, 0, 1, 0), mode="replicate")
+            + F.pad(y_sf[:, :, 1:, :], (0, 0, 0, 1), mode="replicate")
+        ) * 0.25
+
+        mid_mask = (y_sf >= 15.0) & (y_sf <= 165.0)
+        if int(mid_mask.sum().item()) >= 64:
+            g_mid = grad[mid_mask]
+            l_mid = lap[mid_mask]
+            q40 = torch.quantile(g_mid, 0.40)
+            flat = l_mid[g_mid <= q40]
+            fn = float(flat.mean().item()) if flat.numel() > 0 else 0.0
+        else:
+            fn = 0.0
+
+        self._last_p25 = p25
+        self._last_fn = fn
+        active, sigma_eff, alpha = self._update_hysteresis(p25, fn, iso_val)
+        return y_s, active, sigma_eff, alpha, p25, fn
 
     def _yuv_to_rgb01_eye(self, y_e, uv_e):
         """Convert single eye Y [1,1,H,W] & UV [1,2,H/2,W/2] (0..255) to RGB [1,3,H,W] in [0,1]."""
         import torch
         import torch.nn.functional as F
 
-        y_f = y_e.float()
-        uv_up = F.interpolate(uv_e.float() - 128.0, size=(y_f.shape[2], y_f.shape[3]), mode="bilinear", align_corners=False)
+        y_f = y_e.to(self.net_dtype)
+        uv_up = F.interpolate(uv_e.to(self.net_dtype) - 128.0, size=(y_f.shape[2], y_f.shape[3]), mode="bilinear", align_corners=False)
         u = uv_up[:, 0:1]
         v = uv_up[:, 1:2]
         r = y_f + 1.5748 * v
         g = y_f - 0.187324 * u - 0.468124 * v
         b = y_f + 1.8556 * u
-        return (torch.cat((r, g, b), dim=1).clamp(0.0, 255.0) * (1.0 / 255.0)).to(self.net_dtype)
+        return torch.cat((r, g, b), dim=1).clamp(0.0, 255.0) * (1.0 / 255.0)
 
     def _rgb01_to_yuv_eye(self, rgb01, out_dtype):
         import torch
         import torch.nn.functional as F
 
-        rgb = rgb01.float().clamp(0.0, 1.0) * 255.0
+        rgb = rgb01.to(self.net_dtype).clamp(0.0, 1.0) * 255.0
         r, g, b = rgb[:, 0:1], rgb[:, 1:2], rgb[:, 2:3]
         y = 0.2126 * r + 0.7152 * g + 0.0722 * b
         u = (b - y) / 1.8556 + 128.0
@@ -473,8 +501,16 @@ class AdaptiveFastDVDnet:
         rgb_list = []
         px = 0
         for f in win5:
-            rgb_raw = self._yuv_to_rgb01_eye(f["y"][eye_idx:eye_idx + 1], f["uv"][eye_idx:eye_idx + 1])
-            rgb_p, px = self._pad_eye(rgb_raw)
+            cache = f.get("rgb_pad")
+            if cache is None:
+                cache = {}
+                f["rgb_pad"] = cache
+            entry = cache.get(eye_idx)
+            if entry is None:
+                rgb_raw = self._yuv_to_rgb01_eye(f["y"][eye_idx:eye_idx + 1], f["uv"][eye_idx:eye_idx + 1])
+                entry = self._pad_eye(rgb_raw)
+                cache[eye_idx] = entry
+            rgb_p, px = entry
             rgb_list.append(rgb_p)
 
         x0, x1, x2, x3, x4 = rgb_list
@@ -560,8 +596,8 @@ class AdaptiveFastDVDnet:
             dn_uv = torch.cat(uvs_out, dim=0)
 
         a = max(0.0, min(1.0, float(alpha) * self.detail_blend))
-        out_y = (item["y"].float() * (1.0 - a) + dn_y.float() * a).to(item["y"].dtype)
-        out_uv = (item["uv"].float() * (1.0 - a) + dn_uv.float() * a).to(item["uv"].dtype)
+        out_y = item["y"] * (1.0 - a) + dn_y.to(item["y"].dtype) * a
+        out_uv = item["uv"] * (1.0 - a) + dn_uv.to(item["uv"].dtype) * a
 
         self.active_frames += 1
         self.frame_log.append((item["idx"], float(sigma), float(alpha)))
@@ -571,7 +607,7 @@ class AdaptiveFastDVDnet:
         import torch
 
         with torch.no_grad():
-            y_s, want_on, sigma, alpha, _p25, _fn = self._analyze_frame(y_batch, iso_val)
+            y_s = y_batch[:, :, ::4, ::4].to(self.net_dtype)
             cut_before = False
             if self._prev_ys is not None:
                 # Joint binocular cut detection across the entire batch [B, 1, H/4, W/4]
@@ -580,6 +616,12 @@ class AdaptiveFastDVDnet:
                     cut_before = True
                     self.cut_count += 1
             self._prev_ys = y_s
+            need_eval = (self._last_p25 is None) or cut_before or (self._eval_counter == 0)
+            self._eval_counter = (self._eval_counter + 1) % self._eval_stride
+            if need_eval:
+                _, want_on, sigma, alpha, _p25, _fn = self._analyze_frame(y_batch, iso_val, y_s=y_s)
+            else:
+                want_on, sigma, alpha = self._update_hysteresis(self._last_p25, self._last_fn, iso_val)
 
         self._buf.append({
             "idx": int(frame_idx),
@@ -591,6 +633,7 @@ class AdaptiveFastDVDnet:
             "want_on": want_on,
             "sigma": sigma,
             "alpha": alpha,
+            "rgb_pad": {},
         })
 
         ready = []

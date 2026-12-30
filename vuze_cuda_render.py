@@ -1,4 +1,5 @@
 import os
+import sys
 import gc
 import re
 import glob
@@ -2486,9 +2487,25 @@ def writer_worker(enc, q_out, stop_event, err_box, out_slots_np=None, q_free=Non
 _ENCODER_CACHE = {}
 
 
+def _get_selected_cuda_index():
+    try:
+        idx = int(os.environ.get("VUZE_GPU_INDEX", "0"))
+    except ValueError:
+        idx = 0
+    cnt = torch.cuda.device_count()
+    if cnt <= 0:
+        return 0
+    return idx if 0 <= idx < cnt else 0
+
+
 def _select_device():
     if torch.cuda.is_available():
-        return torch.device("cuda")
+        idx = _get_selected_cuda_index()
+        try:
+            torch.cuda.set_device(idx)
+        except Exception:
+            idx = 0
+        return torch.device(f"cuda:{idx}")
     if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
@@ -2737,8 +2754,9 @@ def render_vuze(
             out_pix_fmt = "yuv420p"
             profile_args = []
         nvenc_lookahead = "16" if (out_w * out_h >= 12_000_000) else "32"
+        gpu_idx = device.index if (device.type == "cuda" and device.index is not None) else 0
         v_enc_args = [
-            "-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq",
+            "-c:v", "hevc_nvenc", "-gpu", str(gpu_idx), "-preset", "p6", "-tune", "hq",
         ] + profile_args + [
             "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
             "-multipass", "qres", "-spatial-aq", "1", "-aq-strength", "8",
@@ -2907,10 +2925,10 @@ def render_vuze(
                 uv10 = torch.stack([u10, v10], dim=-1)
                 out_gpu = torch.cat([y10.reshape(-1), uv10.reshape(-1)])
             else:
-                # MPS/CPU safe packing (avoid uint16 cast on MPS)
-                y10 = torch.round(sbs_y.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6
-                u10 = torch.round(sbs_u.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6
-                v10 = torch.round(sbs_v.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) << 6
+                # MPS/CPU safe packing (avoid uint16 cast and bitwise_left_shift on MPS)
+                y10 = torch.round(sbs_y.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) * 64
+                u10 = torch.round(sbs_u.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) * 64
+                v10 = torch.round(sbs_v.clamp(0.0, 255.75) * 4.0).clamp(0.0, 1023.0).to(torch.int32) * 64
                 uv10 = torch.stack([u10, v10], dim=-1)
                 out_gpu = torch.cat([y10.reshape(-1), uv10.reshape(-1)])
         elif in_pix_fmt == "yuv420p10le":

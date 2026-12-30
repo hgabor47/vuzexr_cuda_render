@@ -21,6 +21,7 @@ Zero top-level torch import so the GUI can scan/probe VOB folders instantaneousl
 import os
 import re
 import sys
+import platform
 import json
 import zlib
 import math
@@ -71,6 +72,24 @@ def _concat_spec(vob_paths):
     return "concat:" + "|".join(vob_paths)
 
 
+def _vob_input_fmt_args(path_or_paths):
+    """Return ['-f', 'mpeg'] when a VOB/MPG does not start with an MPEG-PS pack header
+    (e.g. DVD recorder prepended DVDVIDEO-VTS/IFO bytes or zero padding)."""
+    first = path_or_paths[0] if isinstance(path_or_paths, (list, tuple)) else path_or_paths
+    if not first or not isinstance(first, str):
+        return []
+    try:
+        with open(first, "rb") as fh:
+            head = fh.read(4)
+        if head in (b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3"):
+            return []
+        if os.path.splitext(first)[1].lower() in (".vob", ".mpg", ".mpeg"):
+            return ["-f", "mpeg"]
+    except OSError:
+        pass
+    return []
+
+
 def resolve_vob_output_path(vob_info, out_stem, out_dir, use_upscale, use_interp):
     eff_fps = vob_info["out_fps_base"] * (2.0 if (use_interp and vob_info["can_rife"]) else 1.0)
     fps_lbl = f"{int(round(eff_fps))}p"
@@ -87,7 +106,7 @@ def _probe_vob_total_duration(vob_paths, fallback_dur=0.0):
     for vp in vob_paths:
         try:
             raw = subprocess.check_output(
-                ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", vp],
+                ["ffprobe", "-v", "error"] + _vob_input_fmt_args(vp) + ["-print_format", "json", "-show_format", vp],
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -131,7 +150,7 @@ def _build_vob_encoder_config(use_cuda, bit10=True, cq=22, raw_hevc=False, gpu_i
             "-multipass", "qres", "-spatial-aq", "1", "-aq-strength", "8",
             "-temporal-aq", "1", "-rc-lookahead", "32", "-b_ref_mode", "middle",
         ] + tag_args
-    elif sys.platform == "darwin" and _ffmpeg_has_encoder("hevc_videotoolbox"):
+    elif sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64") and _ffmpeg_has_encoder("hevc_videotoolbox"):
         vt_q = max(25, min(90, int(round(100 - cq * 1.8))))
         if bit10:
             in_pix_fmt = "p010le"
@@ -256,7 +275,7 @@ def _detect_bob_field_parity(vob_path, dur_first=0.0):
             cmd = ["ffmpeg", "-v", "error"]
             if not accurate and t_sec > 0.1:
                 cmd += ["-ss", f"{t_sec:.2f}"]
-            cmd += ["-i", vob_path]
+            cmd += _vob_input_fmt_args(vob_path) + ["-i", vob_path]
             if accurate and t_sec > 0.1:
                 cmd += ["-ss", f"{t_sec:.2f}"]
             cmd += [
@@ -332,14 +351,28 @@ def probe_vob_group(vob_paths):
         except OSError:
             pass
 
-    raw = subprocess.check_output(
-        [
-            "ffprobe", "-v", "error", "-print_format", "json",
-            "-show_streams", "-show_format", first,
-        ],
-        text=True,
-        stderr=subprocess.DEVNULL,
-    )
+    fmt_args = _vob_input_fmt_args(first)
+    try:
+        raw = subprocess.check_output(
+            ["ffprobe", "-v", "error"] + fmt_args + [
+                "-print_format", "json",
+                "-show_streams", "-show_format", first,
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError:
+        if fmt_args:
+            raise
+        fmt_args = ["-f", "mpeg"]
+        raw = subprocess.check_output(
+            ["ffprobe", "-v", "error"] + fmt_args + [
+                "-print_format", "json",
+                "-show_streams", "-show_format", first,
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
     data = json.loads(raw)
     v_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
     a_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
@@ -369,7 +402,7 @@ def probe_vob_group(vob_paths):
         cmd_idet = ["ffmpeg", "-v", "info"]
         if seek_t > 0.1:
             cmd_idet += ["-ss", f"{seek_t:.2f}"]
-        cmd_idet += ["-i", first, "-vf", "idet", "-frames:v", "120", "-an", "-f", "null", "-"]
+        cmd_idet += fmt_args + ["-i", first, "-vf", "idet", "-frames:v", "120", "-an", "-f", "null", "-"]
         res_idet = subprocess.run(cmd_idet, capture_output=True, text=True, timeout=20)
         stderr_txt = res_idet.stderr or ""
         m_multi = list(RE_IDET_MULTI.finditer(stderr_txt))
@@ -474,7 +507,7 @@ def decode_vob_preview_rgb(vob_paths, max_w=1600, max_h=1200):
     cmd = ["ffmpeg", "-v", "error"]
     if seek_t > 0.1:
         cmd += ["-ss", f"{seek_t:.2f}"]
-    cmd += [
+    cmd += _vob_input_fmt_args(first) + [
         "-i", first,
         "-vf", vf,
         "-frames:v", "1",
@@ -528,6 +561,10 @@ def _bt601_to_bt709_resize(y_batch, uv_batch, out_w, out_h, is_mps=False):
 def _hash32_i64(x):
     """Bit-exact 32-bit SplitMix/Murmur finalizer using int64 (identical on CUDA, MPS, CPU)."""
     h = x & 0xFFFFFFFF
+    if hasattr(h, "device") and h.device.type == "mps":
+        h = ((h ^ (h // 65536)) * 0x7FEB352D) & 0xFFFFFFFF
+        h = ((h ^ (h // 32768)) * 0x846CA68B) & 0xFFFFFFFF
+        return (h ^ (h // 65536)) & 0xFFFFFFFF
     h = ((h ^ (h >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
     h = ((h ^ (h >> 15)) * 0x846CA68B) & 0xFFFFFFFF
     return (h ^ (h >> 16)) & 0xFFFFFFFF
@@ -663,8 +700,12 @@ class AdaptiveVhsDeflicker:
         sm_packed_t = None
         if self.mode == "auto":
             # Keep FFT probes on GPU and lazily drain them in a single batched D2H copy
-            sm_y_t = F.adaptive_avg_pool2d(yuv, (24, 32)).reshape(-1)
-            sm_uv_t = F.adaptive_avg_pool2d(uvf, (24, 32)).reshape(-1)
+            if yuv.device.type == "mps" and (yuv.shape[2] % 24 != 0 or yuv.shape[3] % 32 != 0):
+                sm_y_t = F.adaptive_avg_pool2d(yuv.cpu(), (24, 32)).to(yuv.device).reshape(-1)
+                sm_uv_t = F.adaptive_avg_pool2d(uvf.cpu(), (24, 32)).to(yuv.device).reshape(-1)
+            else:
+                sm_y_t = F.adaptive_avg_pool2d(yuv, (24, 32)).reshape(-1)
+                sm_uv_t = F.adaptive_avg_pool2d(uvf, (24, 32)).reshape(-1)
             sm_packed_t = torch.cat((sm_y_t, sm_uv_t), dim=0)
         return yb_2d, gb_2d, cut_mad_t, sm_packed_t
 
@@ -1115,12 +1156,14 @@ def render_vob_group(
     )
 
     concat_in = _concat_spec(vob_paths)
+    fmt_args = _vob_input_fmt_args(vob_paths)
     df_warmup = max(10, deflicker.half_uv + 5) if deflicker is not None else 10
     warmup_start = max(0, start_frame - df_warmup) if start_frame > 0 else 0
-    dec_cmd = ["ffmpeg", "-v", "error", "-fflags", "+genpts+discardcorrupt", "-i", concat_in]
+    dec_cmd = ["ffmpeg", "-v", "error", "-fflags", "+genpts+discardcorrupt"] + fmt_args + ["-i", concat_in]
     vf_parts = []
     if is_interlaced:
         vf_parts.append(f"bwdif=mode=1:parity={parity}:deint=all")
+    vf_parts.append(f"scale={src_w}:{src_h}:flags=lanczos")
     if start_frame > 0:
         vf_parts.append(f"select=gte(n\\,{warmup_start})")
     if vf_parts:
@@ -1153,7 +1196,7 @@ def render_vob_group(
         ]
         if max_seconds is not None and float(max_seconds) > 0:
             enc_cmd += ["-t", f"{float(max_seconds):.3f}"]
-        enc_cmd += ["-i", concat_in, "-map", "0:v:0", "-map", "1:a:0?"]
+        enc_cmd += fmt_args + ["-i", concat_in, "-map", "0:v:0", "-map", "1:a:0?"]
         enc_cmd += v_enc_args + [
             "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709",
             "-pix_fmt", out_pix_fmt,
@@ -2324,6 +2367,7 @@ def find_vob_resume_frame(
         vf_parts.append("scale=360:270")
         cmd = [
             "ffmpeg", "-v", "error", "-fflags", "+genpts+discardcorrupt",
+        ] + _vob_input_fmt_args(vob_paths) + [
             "-i", concat_in,
             "-vf", ",".join(vf_parts),
             "-fps_mode", "passthrough",
@@ -2841,6 +2885,7 @@ def mux_vob_h265_parts_with_audio(
         "ffmpeg", "-y", "-v", "error",
         "-r", out_fps_str, "-f", "hevc", "-i", "-",
         "-fflags", "+genpts+discardcorrupt",
+    ] + _vob_input_fmt_args(vob_paths) + [
         "-i", concat_in,
         "-map", "0:v:0", "-map", "1:a:0?",
         "-c:v", "copy", "-tag:v", "hvc1",
@@ -3129,7 +3174,7 @@ def remove_deterministic_grain_mp4(in_mp4, out_mp4, cq=22, bit10=True, cancel_ev
             "-temporal-aq", "1", "-rc-lookahead", "32", "-b_ref_mode", "middle",
             "-tag:v", "hvc1",
         ]
-    elif sys.platform == "darwin" and _ffmpeg_has_encoder("hevc_videotoolbox"):
+    elif sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64") and _ffmpeg_has_encoder("hevc_videotoolbox"):
         vt_q = max(25, min(90, int(round(100 - cq * 1.8))))
         in_pix_fmt = "p010le" if bit10 else "yuv420p"
         out_pix_fmt = in_pix_fmt
@@ -3190,7 +3235,7 @@ def remove_deterministic_grain_mp4(in_mp4, out_mp4, cq=22, bit10=True, cancel_ev
                 y_clean = (yf - beta * m_field).clamp(0.0, 255.75)
                 y10_out = torch.round(y_clean[0, 0] * 4.0).clamp(0.0, 1023.0).to(torch.int32)
                 if in_pix_fmt == "p010le":
-                    y_np_out = (y10_out << 6).cpu().numpy().astype(np.uint16)
+                    y_np_out = (y10_out * 64).cpu().numpy().astype(np.uint16)
                     u_np_out = (u10_np << 6).astype(np.uint16)
                     v_np_out = (v10_np << 6).astype(np.uint16)
                     uv_inter = np.empty((h // 2, w), dtype=np.uint16)

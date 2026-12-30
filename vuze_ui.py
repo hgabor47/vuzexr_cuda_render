@@ -2811,8 +2811,13 @@ class VuzeApp:
                 self.ui_queue.put(("log", f"Stopped: {info['name']}"))
                 break
             except Exception as e:
+                err_msg = f"ERROR ({info['name']}): {e}"
                 self.ui_queue.put(("row_status", (iid, "Error")))
-                self.ui_queue.put(("log", f"ERROR ({info['name']}): {e}"))
+                self.ui_queue.put(("log", err_msg))
+                try:
+                    print(err_msg, file=old_stdout, flush=True)
+                except Exception:
+                    pass
             finally:
                 sys.stdout.flush()
                 sys.stdout = old_stdout
@@ -2821,6 +2826,8 @@ class VuzeApp:
                     import torch
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
+                    elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available() and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                        torch.mps.empty_cache()
                 except Exception:
                     pass
 
@@ -2979,8 +2986,13 @@ class VuzeApp:
                 self.ui_queue.put(("log", f"Continue stopped: {name}"))
                 break
             except Exception as e:
+                err_msg = f"CONTINUE ERROR ({name}): {e}"
                 self.ui_queue.put(("row_status", (iid, "Error")))
-                self.ui_queue.put(("log", f"CONTINUE ERROR ({name}): {e}"))
+                self.ui_queue.put(("log", err_msg))
+                try:
+                    print(err_msg, file=old_stdout, flush=True)
+                except Exception:
+                    pass
             finally:
                 sys.stdout.flush()
                 sys.stdout = old_stdout
@@ -2989,6 +3001,8 @@ class VuzeApp:
                     import torch
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
+                    elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available() and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                        torch.mps.empty_cache()
                 except Exception:
                     pass
 

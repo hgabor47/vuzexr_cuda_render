@@ -12,6 +12,7 @@ Zero top-level torch/numpy imports so the GUI can scan/probe folders instantaneo
 import os
 import re
 import sys
+import platform
 import json
 import queue
 import threading
@@ -654,7 +655,7 @@ def _build_universal_hevc_args(use_cuda, cq=19):
             "-temporal-aq", "1", "-rc-lookahead", "24", "-b_ref_mode", "middle",
             "-tag:v", "hvc1",
         ]
-    if sys.platform == "darwin" and _ffmpeg_has_encoder_fast("hevc_videotoolbox"):
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64") and _ffmpeg_has_encoder_fast("hevc_videotoolbox"):
         vt_q = max(25, min(90, int(round(100 - cq * 1.8))))
         return ["-c:v", "hevc_videotoolbox", "-profile:v", "main", "-q:v", str(vt_q), "-tag:v", "hvc1"]
     return ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq + 1), "-profile:v", "main", "-tag:v", "hvc1"]

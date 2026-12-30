@@ -1,5 +1,6 @@
 import os
 import sys
+import platform
 import gc
 import re
 import glob
@@ -1462,6 +1463,20 @@ def _make_norm_xy_grids(h, w, device):
     return torch.meshgrid(yy, xx, indexing="ij") # (gy, gx)
 
 
+def _pad_circular_x(t, pad):
+    if pad <= 0:
+        return t
+    if t.device.type == "mps":
+        w = t.shape[-1]
+        if pad <= w:
+            return torch.cat((t[..., -pad:], t, t[..., :pad]), dim=-1)
+        reps = (pad + w - 1) // w
+        left = t.repeat(1, 1, 1, reps)[..., -pad:]
+        right = t.repeat(1, 1, 1, reps)[..., :pad]
+        return torch.cat((left, t, right), dim=-1)
+    return F.pad(t, (pad, pad, 0, 0), mode="circular")
+
+
 def align_360_seam_local(
     y0, y1, uv0, uv1, th0_uv, v0_uv, vs0_uv, th1_uv, v1_uv, vs1_uv,
     base_grids, m0_uv=None, m1_uv=None, feather_deg=5.0, max_dx_8=10, max_dy_8=3,
@@ -1482,7 +1497,7 @@ def align_360_seam_local(
         pad = win // 2
 
         def bm(t):
-            tp = F.pad(t, (pad, pad, 0, 0), mode="circular")
+            tp = _pad_circular_x(t, pad)
             tp = F.pad(tp, (0, 0, pad, pad), mode="replicate")
             return F.avg_pool2d(tp, win, stride=1)
 
@@ -1492,7 +1507,7 @@ def align_360_seam_local(
         ss = torch.sqrt((bm(s8 * s8) - sm * sm).clamp(min=1e-4))
 
         def pad_s(t):
-            tp = F.pad(t, (max_dx_8, max_dx_8, 0, 0), mode="circular")
+            tp = _pad_circular_x(t, max_dx_8)
             return F.pad(tp, (0, 0, max_dy_8, max_dy_8), mode="replicate")
 
         s8_p, sm_p, ss_p = pad_s(s8), pad_s(sm), pad_s(ss)
@@ -1551,7 +1566,7 @@ def align_360_seam_local(
             k /= k.sum()
             kh = k.view(1, 1, 1, -1)
             kv = k.view(1, 1, -1, 1)
-            out = F.conv2d(F.pad(t, (rad, rad, 0, 0), mode="circular"), kh)
+            out = F.conv2d(_pad_circular_x(t, rad), kh)
             return F.conv2d(F.pad(out, (0, 0, rad, rad), mode="replicate"), kv)
 
         ys_n = torch.linspace(0.0, 1.0, h8, device=y0.device).view(1, 1, h8, 1)
@@ -1601,7 +1616,7 @@ def align_360_seam_local(
     mc1_w = warp_xy(mc1_uv.float(), sh1_x_uv, sh1_y_uv, gy_uv, gx_uv) if mc1_uv is not None else None
 
     def erode_1px(v):
-        vp = F.pad(F.pad(v, (1, 1, 0, 0), mode="circular"), (0, 0, 1, 1), mode="replicate")
+        vp = F.pad(_pad_circular_x(v, 1), (0, 0, 1, 1), mode="replicate")
         return -F.max_pool2d(-vp, 3, stride=1)
 
     v0_w = erode_1px(v0_wp) > 0.99
@@ -2763,7 +2778,7 @@ def render_vuze(
             "-temporal-aq", "1", "-rc-lookahead", nvenc_lookahead, "-b_ref_mode", "middle",
             "-tag:v", "hvc1",
         ]
-    elif sys.platform == "darwin" and _ffmpeg_has_encoder("hevc_videotoolbox"):
+    elif sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64") and _ffmpeg_has_encoder("hevc_videotoolbox"):
         vt_q = max(25, min(90, int(round(100 - cq * 1.8))))
         if bit10:
             in_pix_fmt = "p010le"
@@ -2820,6 +2835,9 @@ def render_vuze(
     if use_cuda:
         gc.collect()
         torch.cuda.empty_cache()
+    elif use_mps and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        gc.collect()
+        torch.mps.empty_cache()
 
     enc_meta_args = ["-map_metadata", "1"]
     if eff_capture_ts is not None:
@@ -3310,20 +3328,25 @@ def render_vuze(
                 _emit_frame(interpolator.prev_y, interpolator.prev_uv)
             _put_with_stop(q_out, None, stop_event)
     finally:
-        if not normal_eof or err_box:
+        aborting = (not normal_eof) or bool(err_box)
+        if aborting:
             stop_event.set()
-        t_write.join(timeout=120.0)
-        try:
-            if not t_write.is_alive():
-                enc.stdin.close()
-        except OSError:
-            pass
-        if stop_event.is_set() and not normal_eof:
             for p in (dec_left, dec_right, enc):
                 if p.poll() is None:
-                    p.terminate()
+                    if p is enc and out_frames == 0:
+                        p.kill()
+                    else:
+                        p.terminate()
+            t_write.join(timeout=10.0)
             try:
                 enc.stdin.close()
+            except OSError:
+                pass
+        else:
+            t_write.join(timeout=120.0)
+            try:
+                if not t_write.is_alive():
+                    enc.stdin.close()
             except OSError:
                 pass
         t_read.join(timeout=10.0)
@@ -3363,6 +3386,8 @@ def render_vuze(
         gc.collect()
         if use_cuda:
             torch.cuda.empty_cache()
+        elif use_mps and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
 
     if cancel_event is not None and cancel_event.is_set():
         if os.path.isfile(out_path):
@@ -3488,7 +3513,7 @@ def _level_equirect_jpg(rgb_t, is_360, pitch_deg, roll_deg):
         lon = torch.atan2(dc[..., 0], dc[..., 2])
         lat = torch.asin((-dc[..., 1]).clamp(-1.0, 1.0))
         pad_x = 2
-        src_pad = F.pad(rgb_t, (pad_x, pad_x, 0, 0), mode="circular")
+        src_pad = _pad_circular_x(rgb_t, pad_x)
         Wp = W + 2 * pad_x
         u_wrap = ((lon / (2.0 * math.pi) + 0.5) * W) % W + pad_x
         gx = 2.0 * (u_wrap / Wp) - 1.0
@@ -3927,6 +3952,8 @@ def render_vuze_jpg(
         gc.collect()
         if use_cuda:
             torch.cuda.empty_cache()
+        elif use_mps and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
 
     write_rgb_image(out_path, out_rgb, jpeg_q=jpeg_quality)
     out_h_img, out_w_img = out_rgb.shape[:2]

@@ -726,11 +726,20 @@ def fit_planar_disparity_4p(
         best_ddx = torch.where(better, ddx_t[row_ix], best_ddx)
         best_ddy = torch.where(better, float(ddy), best_ddy)
 
-    dx_full_h = (dx_h0 + best_ddx)[0, 0].to(torch.float64) * f_scale
-    dy_full_h = (dy_h0 + best_ddy)[0, 0].to(torch.float64) * f_scale
-    corr_t = best_c_h[0, 0].to(torch.float64)
-    std_t = r_std_h[0, 0].to(torch.float64)
-    m_t = m_h[0, 0].to(torch.float64)
+    if dev.type == "mps":
+        dx_full_h = (dx_h0 + best_ddx)[0, 0].cpu().to(torch.float64) * f_scale
+        dy_full_h = (dy_h0 + best_ddy)[0, 0].cpu().to(torch.float64) * f_scale
+        corr_t = best_c_h[0, 0].cpu().to(torch.float64)
+        std_t = r_std_h[0, 0].cpu().to(torch.float64)
+        m_t = m_h[0, 0].cpu().to(torch.float64)
+        fit_dev = torch.device("cpu")
+    else:
+        dx_full_h = (dx_h0 + best_ddx)[0, 0].to(torch.float64) * f_scale
+        dy_full_h = (dy_h0 + best_ddy)[0, 0].to(torch.float64) * f_scale
+        corr_t = best_c_h[0, 0].to(torch.float64)
+        std_t = r_std_h[0, 0].to(torch.float64)
+        m_t = m_h[0, 0].to(torch.float64)
+        fit_dev = dev
 
     w_base = (
         ((1.0 - m_t.clamp(0.0, 1.0)) ** 3)
@@ -745,8 +754,8 @@ def fit_planar_disparity_4p(
     if int(sel.sum().item()) < 20:
         return dx0_px, 0.0, 0.0, dy0_px, ring_corr
 
-    ys_n = (torch.arange(Hh, device=dev, dtype=torch.float64) + 0.5) / Hh * 2.0 - 1.0
-    xs_n = (torch.arange(Wh, device=dev, dtype=torch.float64) + 0.5) / Wh * 2.0 - 1.0
+    ys_n = (torch.arange(Hh, device=fit_dev, dtype=torch.float64) + 0.5) / Hh * 2.0 - 1.0
+    xs_n = (torch.arange(Wh, device=fit_dev, dtype=torch.float64) + 0.5) / Wh * 2.0 - 1.0
     yng, xng = torch.meshgrid(ys_n, xs_n, indexing="ij")
 
     xv, yv = xng[sel], yng[sel]
@@ -769,8 +778,8 @@ def fit_planar_disparity_4p(
     delta_x = max(1.0, 2.5 * scale_f)
     X = torch.stack([torch.ones_like(xv), xv, yv], dim=1)
     a = torch.median(dxv)
-    b = torch.zeros((), device=dev, dtype=torch.float64)
-    c = torch.zeros((), device=dev, dtype=torch.float64)
+    b = torch.zeros((), device=fit_dev, dtype=torch.float64)
+    c = torch.zeros((), device=fit_dev, dtype=torch.float64)
     for _ in range(3):
         res = (dxv - (a + b * xv + c * yv)).abs()
         h_w = torch.where(res <= delta_x, torch.ones_like(res), delta_x / res.clamp(min=1e-6))
@@ -3278,12 +3287,12 @@ class StereoVerticalFixer:
         if n_valid < 50:
             return None
 
-        yv = dy_px[conf_fit].double().cpu().numpy()
-        s_lon = sin_lon8[conf_fit].double().cpu().numpy()
-        gv = g_eff[conf_fit].double().cpu().numpy()
-        cv = best_c[conf_fit].double().cpu().numpy()
-        sv = r_s[conf_fit].double().cpu().numpy()
-        lat_deg_v = lat8_g[conf_fit].abs().double().cpu().numpy() * (180.0 / math.pi)
+        yv = dy_px[conf_fit].cpu().numpy().astype(np.float64)
+        s_lon = sin_lon8[conf_fit].cpu().numpy().astype(np.float64)
+        gv = g_eff[conf_fit].cpu().numpy().astype(np.float64)
+        cv = best_c[conf_fit].cpu().numpy().astype(np.float64)
+        sv = r_s[conf_fit].cpu().numpy().astype(np.float64)
+        lat_deg_v = lat8_g[conf_fit].abs().cpu().numpy().astype(np.float64) * (180.0 / math.pi)
         w_base = np.clip((cv - 0.68) / 0.32, 0.0, 1.0) ** 2 * np.clip((sv - 3.0) / 10.0, 0.0, 1.0)
 
         # 2-step rigid fit: estimate horizon (c0, c1) strictly on |lat|<=12 deg when well-textured
@@ -3340,8 +3349,12 @@ class StereoVerticalFixer:
             * ((r_s - 3.0) / 10.0).clamp(0.0, 1.0)
             * off_axis.float()
         )
-        num_64 = gaussian_blur(F.adaptive_avg_pool2d(w_pix * k_pix, (64, 64)), 8.5)
-        den_64 = gaussian_blur(F.adaptive_avg_pool2d(w_pix, (64, 64)), 8.5)
+        if self.device.type == "mps" and (h8 % 64 != 0 or w8 % 64 != 0):
+            num_64 = gaussian_blur(F.adaptive_avg_pool2d((w_pix * k_pix).cpu(), (64, 64)).to(self.device), 8.5)
+            den_64 = gaussian_blur(F.adaptive_avg_pool2d(w_pix.cpu(), (64, 64)).to(self.device), 8.5)
+        else:
+            num_64 = gaussian_blur(F.adaptive_avg_pool2d(w_pix * k_pix, (64, 64)), 8.5)
+            den_64 = gaussian_blur(F.adaptive_avg_pool2d(w_pix, (64, 64)), 8.5)
         prior_w = 0.002
         k_coarse = ((num_64 + prior_w * k0_pos) / (den_64 + prior_w)).clamp(0.0, 100.0 * scale)
 
@@ -3362,7 +3375,10 @@ class StereoVerticalFixer:
     def _warp_pair(self, t, dy_coarse, mode="bicubic", clamp_range=None):
         _, _, h, w = t.shape
         orig_dtype = t.dtype
-        dy_full = F.interpolate(dy_coarse, size=(h, w), mode="bicubic", align_corners=False)[0, 0]
+        is_mps = (t.device.type == "mps")
+        interp_mode = "bilinear" if is_mps else "bicubic"
+        sample_mode = "bilinear" if (is_mps and mode == "bicubic") else mode
+        dy_full = F.interpolate(dy_coarse, size=(h, w), mode=interp_mode, align_corners=False)[0, 0]
         bx, by = self._get_base_grid(h, w, dtype=torch.float32)
         shift_norm = dy_full / float(self.eye_h)
         gy_l = by + shift_norm
@@ -3371,7 +3387,7 @@ class StereoVerticalFixer:
             torch.stack([bx, gy_l], dim=-1),
             torch.stack([bx, gy_r], dim=-1),
         ], dim=0)
-        out = F.grid_sample(t.float(), grid, mode=mode, padding_mode="border", align_corners=False)
+        out = F.grid_sample(t.float(), grid, mode=sample_mode, padding_mode="border", align_corners=False)
         if clamp_range is not None:
             out = out.clamp(clamp_range[0], clamp_range[1])
         return out.to(orig_dtype)
